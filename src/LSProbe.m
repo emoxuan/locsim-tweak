@@ -1,15 +1,12 @@
 //
-//  LSProbe.m  （第二版：抓运行时对象状态）
+//  LSProbe.m  （第三版：手动触发快照）
 //
-//  目的变了：
-//  前两版只 dump 类的方法列表，但我需要的是「运行时那个实例里存了什么」。
-//  具体要查：
-//    1. MMMainViewController / MMMapMenuView 的成员变量 —— 图标状态从哪来
-//    2. LSUserDefaultsManager 的成员变量 —— 内存里那份 datas 在哪
-//    3. GPSManager 的成员变量 —— 是否有 isFaking 之类的标记
+//  前两版的问题：
+//  自动 3 秒弹面板，正好挡在用户操作之前，来不及「先用原功能、再用插件」。
 //
-//  重点：如果原 App 在内存里维护状态、落盘时覆盖 UserDefaults，
-//  那我改 UserDefaults 就会被冲掉，必须改内存里那份。
+//  改成：装一个小的悬浮按钮，点一次拍一张快照。
+//  可以连续点多次，每次追加一段，最后一次性导出 ——
+//  这样「原功能操作后」和「插件操作后」两份状态都在同一个文件里，直接对比。
 //
 
 #import <Foundation/Foundation.h>
@@ -19,8 +16,9 @@
 #import <stdarg.h>
 
 static NSMutableString *gLog = nil;
+static NSInteger gSnapshotCount = 0;
 
-static void LSProbeAppend(NSString *fmt, ...) {
+static void LSAppend(NSString *fmt, ...) {
     if (!gLog) gLog = [NSMutableString string];
     va_list ap;
     va_start(ap, fmt);
@@ -35,15 +33,15 @@ static NSString *LSDescribe(id v) {
     if (!v || v == [NSNull null]) return @"(null)";
     if ([v isKindOfClass:[NSString class]]) {
         NSString *s = v;
-        if (s.length > 120) s = [[s substringToIndex:120] stringByAppendingString:@"…"];
+        if (s.length > 100) s = [[s substringToIndex:100] stringByAppendingString:@"…"];
         return [NSString stringWithFormat:@"\"%@\"", s];
     }
     if ([v isKindOfClass:[NSNumber class]]) return [v stringValue];
     if ([v isKindOfClass:[NSArray class]]) {
         NSArray *a = v;
         NSMutableString *m = [NSMutableString stringWithFormat:@"<NSArray %lu>", (unsigned long)a.count];
-        for (NSUInteger i = 0; i < MIN(a.count, (NSUInteger)3); i++) {
-            [m appendFormat:@"\n          [%lu] %@", (unsigned long)i, LSDescribe(a[i])];
+        for (NSUInteger i = 0; i < MIN(a.count, (NSUInteger)2); i++) {
+            [m appendFormat:@"\n            [%lu] %@", (unsigned long)i, LSDescribe(a[i])];
         }
         return m;
     }
@@ -52,8 +50,8 @@ static NSString *LSDescribe(id v) {
         NSMutableString *m = [NSMutableString stringWithFormat:@"<NSDictionary %lu>", (unsigned long)d.count];
         NSUInteger i = 0;
         for (id k in d) {
-            if (i++ >= 6) break;
-            [m appendFormat:@"\n          %@ = %@", k, LSDescribe(d[k])];
+            if (i++ >= 8) break;
+            [m appendFormat:@"\n            %@ = %@", k, LSDescribe(d[k])];
         }
         return m;
     }
@@ -63,25 +61,23 @@ static NSString *LSDescribe(id v) {
     return [v description];
 }
 
-/// dump 一个类的实例变量名 + 类型
 static void LSDumpIvars(Class cls) {
     unsigned int n = 0;
     Ivar *ivars = class_copyIvarList(cls, &n);
-    LSProbeAppend(@"  -- %@ 的成员变量 (%u) --", NSStringFromClass(cls), n);
+    LSAppend(@"  [%@] 成员变量 %u 个：", NSStringFromClass(cls), n);
     for (unsigned int i = 0; i < n; i++) {
         const char *name = ivar_getName(ivars[i]);
         const char *type = ivar_getTypeEncoding(ivars[i]);
-        LSProbeAppend(@"     %s   %s", name ? name : "?", type ? type : "?");
+        LSAppend(@"     %s   %s", name ? name : "?", type ? type : "?");
     }
     free(ivars);
 }
 
-/// dump 一个存活对象的实例变量值
 static void LSDumpObject(id obj, NSString *label) {
     if (!obj) return;
     Class cls = object_getClass(obj);
-    LSProbeAppend(@"");
-    LSProbeAppend(@"=== %@ (%@) ===", label, NSStringFromClass(cls));
+    LSAppend(@"");
+    LSAppend(@"  === %@ (%@) ===", label, NSStringFromClass(cls));
 
     unsigned int n = 0;
     Ivar *ivars = class_copyIvarList(cls, &n);
@@ -90,22 +86,20 @@ static void LSDumpObject(id obj, NSString *label) {
         const char *type = ivar_getTypeEncoding(ivars[i]);
         if (!name || !type) continue;
 
-        // 只读对象类型（@），基本类型跳过
         if (type[0] != '@') {
-            LSProbeAppend(@"   %s (%s) = <基本类型>", name, type);
+            LSAppend(@"     %s (%s) = <基本类型>", name, type);
             continue;
         }
         @try {
             id v = [obj valueForKey:[NSString stringWithUTF8String:name]];
-            LSProbeAppend(@"   %s = %@", name, LSDescribe(v));
+            LSAppend(@"     %s = %@", name, LSDescribe(v));
         } @catch (NSException *e) {
-            LSProbeAppend(@"   %s = <读取失败>", name);
+            LSAppend(@"     %s = <读取失败>", name);
         }
     }
     free(ivars);
 }
 
-/// 递归找视图层级里指定类的实例
 static void LSFindViews(UIView *root, NSMutableArray *out) {
     if (!root) return;
     [out addObject:root];
@@ -114,27 +108,172 @@ static void LSFindViews(UIView *root, NSMutableArray *out) {
     }
 }
 
-@interface LSProbePanel : UIViewController
+static UIWindow *LSKeyWindow(void) {
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (w.isKeyWindow) return w;
+            }
+        }
+    }
+    return UIApplication.sharedApplication.keyWindow;
+}
+
+#pragma mark - 采集
+
+/// 拍一张快照，追加到 gLog
+static void LSCapture(NSString *note) {
+    gSnapshotCount++;
+
+    LSAppend(@"");
+    LSAppend(@"###############################################");
+    LSAppend(@"### 快照 %ld   —— %@", (long)gSnapshotCount, note ?: @"");
+    NSDateFormatter *f = [NSDateFormatter new];
+    f.dateFormat = @"HH:mm:ss";
+    LSAppend(@"### 时间 %@", [f stringFromDate:[NSDate date]]);
+    LSAppend(@"###############################################");
+
+    // 1. 关键类是否存在
+    LSAppend(@"");
+    LSAppend(@"[1] 关键类");
+    for (NSString *n in @[@"MMMapMenuView", @"MMMainViewController", @"MMMapView",
+                          @"GPSManager", @"LSUserDefaultsManager", @"HomeVC", @"MMMainView"]) {
+        Class c = NSClassFromString(n);
+        LSAppend(@"    %@: %@", n, c ? @"有" : @"无");
+    }
+
+    // 2. 成员变量表
+    LSAppend(@"");
+    LSAppend(@"[2] 成员变量");
+    for (NSString *n in @[@"MMMapMenuView", @"GPSManager", @"LSUserDefaultsManager"]) {
+        Class c = NSClassFromString(n);
+        if (c) LSDumpIvars(c);
+    }
+
+    // 3. 视图层级里的自定义类
+    LSAppend(@"");
+    LSAppend(@"[3] 视图层级（只看非系统类）");
+    UIWindow *win = LSKeyWindow();
+    NSMutableArray *views = [NSMutableArray array];
+    LSFindViews(win, views);
+    LSAppend(@"    视图总数: %lu", (unsigned long)views.count);
+
+    NSMutableArray *custom = [NSMutableArray array];
+    for (UIView *v in views) {
+        NSString *cn = NSStringFromClass([v class]);
+        if ([cn hasPrefix:@"UI"] || [cn hasPrefix:@"_UI"] ||
+            [cn hasPrefix:@"MK"] || [cn hasPrefix:@"NS"] ||
+            [cn hasPrefix:@"CAM"] || [cn hasPrefix:@"WK"]) continue;
+        LSAppend(@"    %@", cn);
+        [custom addObject:v];
+    }
+
+    // 4. 关键视图的实际取值
+    LSAppend(@"");
+    LSAppend(@"[4] 关键视图的实例值");
+    for (UIView *v in custom) {
+        NSString *cn = NSStringFromClass([v class]);
+        if ([cn isEqualToString:@"MMMapMenuView"] ||
+            [cn isEqualToString:@"MMMainView"]) {
+            LSDumpObject(v, cn);
+        }
+    }
+
+    // 5. GPSManager 实例
+    LSAppend(@"");
+    LSAppend(@"[5] GPSManager");
+    Class gps = NSClassFromString(@"GPSManager");
+    if (gps) {
+        BOOL found = NO;
+        for (NSString *selName in @[@"defaultManager", @"sharedManager",
+                                    @"sharedInstance", @"shared"]) {
+            SEL s = NSSelectorFromString(selName);
+            if (![gps respondsToSelector:s]) {
+                LSAppend(@"    + %@: 无", selName);
+                continue;
+            }
+            LSAppend(@"    + %@: 有", selName);
+            id inst = ((id(*)(id, SEL))objc_msgSend)(gps, s);
+            if (inst) {
+                LSDumpObject(inst, @"GPSManager 实例");
+                found = YES;
+            }
+        }
+        if (!found) LSAppend(@"    没有单例方法返回实例");
+    } else {
+        LSAppend(@"    类不存在");
+    }
+
+    // 6. UserDefaults 现状（最关键）
+    LSAppend(@"");
+    LSAppend(@"[6] UserDefaults 现状");
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    LSAppend(@"    USERDEFAULT_APP_LS_STATE_ISON = %@",
+             [ud objectForKey:@"USERDEFAULT_APP_LS_STATE_ISON"]);
+
+    id datas = [ud objectForKey:@"datas"];
+    if ([datas isKindOfClass:[NSArray class]]) {
+        NSArray *arr = datas;
+        LSAppend(@"    datas 条数: %lu", (unsigned long)arr.count);
+
+        NSInteger f1 = 0;
+        NSMutableArray *fakingNames = [NSMutableArray array];
+        for (id item in arr) {
+            if (![item isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *d = item;
+            if ([[d objectForKey:@"faking"] description].length &&
+                [[d objectForKey:@"faking"] isEqual:@"1"]) {
+                f1++;
+                NSString *rm = [d objectForKey:@"remark"] ?: @"(无备注)";
+                [fakingNames addObject:rm];
+            }
+        }
+        LSAppend(@"    faking=1 的条数: %ld", (long)f1);
+        for (NSString *n in fakingNames) {
+            LSAppend(@"       -> %@", n);
+        }
+    } else {
+        LSAppend(@"    datas 类型异常: %@", datas ? NSStringFromClass([datas class]) : @"nil");
+    }
+
+    // 7. 所有含 faking / state / LS 的 UserDefaults 键（找漏掉的开关）
+    LSAppend(@"");
+    LSAppend(@"[7] 其它可能相关的 UserDefaults 键");
+    NSDictionary *all = [ud dictionaryRepresentation];
+    for (NSString *k in [[all allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+        NSString *lower = [k lowercaseString];
+        if ([lower containsString:@"ls"] || [lower containsString:@"fake"] ||
+            [lower containsString:@"simul"] || [lower containsString:@"state"] ||
+            [lower containsString:@"gps"] || [lower containsString:@"location"]) {
+            LSAppend(@"    %@ = %@", k, LSDescribe(all[k]));
+        }
+    }
+
+    LSAppend(@"");
+    LSAppend(@"[快照 %ld 结束]", (long)gSnapshotCount);
+}
+
+#pragma mark - 面板
+
+@interface LSPanel : UIViewController
 @property (nonatomic, strong) NSString *text;
 @end
 
-@implementation LSProbePanel
+@implementation LSPanel
 
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor systemBackgroundColor];
 
-    UITextView *tv = [[UITextView alloc] initWithFrame:CGRectZero];
+    UITextView *tv = [UITextView new];
     tv.text = self.text;
     tv.editable = NO;
     tv.selectable = YES;
     tv.font = [UIFont fontWithName:@"Menlo" size:10]
         ?: [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular];
-    tv.textColor = [UIColor labelColor];
-    tv.backgroundColor = [UIColor secondarySystemBackgroundColor];
-    tv.translatesAutoresizingMaskIntoConstraints = NO;
     tv.textContainerInset = UIEdgeInsetsMake(10, 8, 10, 8);
-    tv.contentOffset = CGPointZero;
+    tv.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:tv];
 
     UIButton *export = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -160,7 +299,7 @@ static void LSFindViews(UIView *root, NSMutableArray *out) {
     [NSLayoutConstraint activateConstraints:@[
         [close.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
         [close.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
-        [close.widthAnchor constraintEqualToConstant:88],
+        [close.widthAnchor constraintEqualToConstant:80],
         [close.heightAnchor constraintEqualToConstant:46],
 
         [export.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
@@ -179,10 +318,10 @@ static void LSFindViews(UIView *root, NSMutableArray *out) {
     NSString *text = self.text ?: @"";
     NSString *docDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
                                                            NSUserDomainMask, YES).firstObject;
-    NSString *fileName = [NSString stringWithFormat:@"lsprobe-%@.txt", [[NSDate date] description]];
-    fileName = [[fileName stringByReplacingOccurrencesOfString:@":" withString:@"-"]
-                stringByReplacingOccurrencesOfString:@" " withString:@"_"];
-    NSString *path = [docDir stringByAppendingPathComponent:fileName];
+    NSString *fn = [NSString stringWithFormat:@"lsprobe-%@.txt", [[NSDate date] description]];
+    fn = [[fn stringByReplacingOccurrencesOfString:@":" withString:@"-"]
+          stringByReplacingOccurrencesOfString:@" " withString:@"_"];
+    NSString *path = [docDir stringByAppendingPathComponent:fn];
     [text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
     NSURL *url = [NSURL fileURLWithPath:path];
@@ -202,129 +341,101 @@ static void LSFindViews(UIView *root, NSMutableArray *out) {
 
 @end
 
-static UIWindow *LSProbeWindow(void) {
-    if (@available(iOS 13.0, *)) {
-        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
-                if (w.isKeyWindow) return w;
-            }
-        }
-    }
-    return UIApplication.sharedApplication.keyWindow;
+#pragma mark - 触发按钮
+
+@interface LSTrigger : NSObject
++ (instancetype)shared;
+- (void)capture;
+- (void)showPanel;
+@end
+
+@implementation LSTrigger
+
++ (instancetype)shared {
+    static LSTrigger *s;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ s = [LSTrigger new]; });
+    return s;
 }
+
+- (UIViewController *)topVC {
+    UIViewController *vc = LSKeyWindow().rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    if ([vc isKindOfClass:[UINavigationController class]]) {
+        vc = ((UINavigationController *)vc).visibleViewController;
+    } else if ([vc isKindOfClass:[UITabBarController class]]) {
+        vc = ((UITabBarController *)vc).selectedViewController;
+    }
+    return vc;
+}
+
+/// 点一次：拍快照 + 弹面板
+- (void)capture {
+    LSCapture(@"手动触发");
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self showPanel];
+    });
+}
+
+- (void)showPanel {
+    UIViewController *top = [self topVC];
+    if (!top) return;
+
+    LSPanel *p = [LSPanel new];
+    p.text = [gLog copy];
+    p.modalPresentationStyle = UIModalPresentationFullScreen;
+    [top presentViewController:p animated:YES completion:nil];
+}
+
+@end
+
+#pragma mark - 入口
 
 __attribute__((constructor))
 static void LSProbeInit(void) {
-    LSProbeAppend(@"===== 探针 v2 已加载（运行时对象检查） =====");
+    NSLog(@"[LSProbe] 探针 v3 已加载（手动触发）");
 
-    // 等界面完全起来
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-
-        // ---------- 1. 找关键类 ----------
-        NSArray *classNames = @[@"MMMainViewController", @"MMMapMenuView", @"MMMapView",
-                                @"GPSManager", @"LSUserDefaultsManager", @"HomeVC"];
-        LSProbeAppend(@"");
-        LSProbeAppend(@"========== 1. 类是否存在 ==========");
-        for (NSString *n in classNames) {
-            Class c = NSClassFromString(n);
-            LSProbeAppend(@"  %@: %@", n, c ? @"有" : @"无");
+        UIWindow *win = LSKeyWindow();
+        if (!win) {
+            NSLog(@"[LSProbe] 找不到窗口");
+            return;
         }
 
-        // ---------- 2. dump 关键类的成员变量 ----------
-        LSProbeAppend(@"");
-        LSProbeAppend(@"========== 2. 关键类的成员变量 ==========");
-        for (NSString *n in @[@"MMMapMenuView", @"MMMainViewController",
-                              @"GPSManager", @"LSUserDefaultsManager"]) {
-            Class c = NSClassFromString(n);
-            if (c) {
-                LSProbeAppend(@"");
-                LSDumpIvars(c);
-            }
+        // 右下角一个小按钮，点一次拍一张快照
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+        btn.frame = CGRectMake(0, 0, 54, 54);
+        btn.backgroundColor = [UIColor colorWithRed:0.9 green:0.3 blue:0.2 alpha:0.92];
+        btn.layer.cornerRadius = 27;
+        btn.layer.shadowColor = [UIColor blackColor].CGColor;
+        btn.layer.shadowOpacity = 0.3;
+        btn.layer.shadowRadius = 6;
+
+        if (@available(iOS 13.0, *)) {
+            [btn setImage:[UIImage systemImageNamed:@"camera.fill"] forState:UIControlStateNormal];
+            btn.tintColor = [UIColor whiteColor];
+        } else {
+            [btn setTitle:@"拍照" forState:UIControlStateNormal];
+            [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+            btn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
         }
 
-        // ---------- 3. 找视图层级里的实例 ----------
-        LSProbeAppend(@"");
-        LSProbeAppend(@"========== 3. 视图层级 ==========");
-        UIWindow *win = LSProbeWindow();
-        NSMutableArray *views = [NSMutableArray array];
-        LSFindViews(win, views);
-        LSProbeAppend(@"视图总数: %lu", (unsigned long)views.count);
+        [btn addTarget:[LSTrigger shared]
+                action:@selector(capture)
+      forControlEvents:UIControlEventTouchUpInside];
 
-        for (UIView *v in views) {
-            NSString *cn = NSStringFromClass([v class]);
-            // 只打印非系统类
-            if ([cn hasPrefix:@"UI"] || [cn hasPrefix:@"_UI"] ||
-                [cn hasPrefix:@"MK"] || [cn hasPrefix:@"NS"]) continue;
-            LSProbeAppend(@"  %@", cn);
+        CGFloat bottomInset = 90;
+        if (@available(iOS 11.0, *)) {
+            bottomInset = win.safeAreaInsets.bottom + 90;
         }
+        btn.center = CGPointMake(win.bounds.size.width - 44,
+                                 win.bounds.size.height - bottomInset);
+        btn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
+                               UIViewAutoresizingFlexibleTopMargin;
+        btn.tag = 998877;
 
-        // ---------- 4. dump 关键视图实例的值 ----------
-        LSProbeAppend(@"");
-        LSProbeAppend(@"========== 4. 关键实例的值 ==========");
-        for (UIView *v in views) {
-            NSString *cn = NSStringFromClass([v class]);
-            if ([cn isEqualToString:@"MMMapMenuView"] ||
-                [cn isEqualToString:@"MMMainView"] ||
-                [cn isEqualToString:@"MMMapView"]) {
-                LSDumpObject(v, [NSString stringWithFormat:@"视图 %@", cn]);
-            }
-        }
-
-        // ---------- 5. 找 GPSManager 的实例 ----------
-        LSProbeAppend(@"");
-        LSProbeAppend(@"========== 5. GPSManager 单例探测 ==========");
-        Class gps = NSClassFromString(@"GPSManager");
-        if (gps) {
-            for (NSString *selName in @[@"defaultManager", @"sharedManager",
-                                        @"sharedInstance", @"shared"]) {
-                SEL s = NSSelectorFromString(selName);
-                BOOL has = [gps respondsToSelector:s];
-                LSProbeAppend(@"  + %@: %@", selName, has ? @"有" : @"无");
-                if (has) {
-                    id inst = ((id(*)(id, SEL))objc_msgSend)(gps, s);
-                    LSProbeAppend(@"      -> %@", inst ? NSStringFromClass([inst class]) : @"nil");
-                    if (inst) LSDumpObject(inst, @"GPSManager 实例");
-                }
-            }
-        }
-
-        // ---------- 6. 当前 UserDefaults 里的关键值 ----------
-        LSProbeAppend(@"");
-        LSProbeAppend(@"========== 6. 当前 UserDefaults 状态 ==========");
-        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-        LSProbeAppend(@"  USERDEFAULT_APP_LS_STATE_ISON = %@",
-                      [ud objectForKey:@"USERDEFAULT_APP_LS_STATE_ISON"]);
-
-        id datas = [ud objectForKey:@"datas"];
-        if ([datas isKindOfClass:[NSArray class]]) {
-            LSProbeAppend(@"  datas 条数: %lu", (unsigned long)[(NSArray *)datas count]);
-            NSInteger faking1 = 0;
-            for (id item in datas) {
-                if ([item isKindOfClass:[NSDictionary class]]) {
-                    if ([[item objectForKey:@"faking"] isEqual:@"1"]) faking1++;
-                }
-            }
-            LSProbeAppend(@"  其中 faking=1 的: %ld 条", (long)faking1);
-        }
-
-        LSProbeAppend(@"");
-        LSProbeAppend(@"===== 探针 v2 结束 =====");
-
-        NSString *text = [gLog copy];
-        NSString *docDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
-                                                               NSUserDomainMask, YES).firstObject;
-        [text writeToFile:[docDir stringByAppendingPathComponent:@"lsprobe.log"]
-               atomically:YES encoding:NSUTF8StringEncoding error:nil];
-
-        UIWindow *w = LSProbeWindow();
-        UIViewController *top = w.rootViewController;
-        while (top.presentedViewController) top = top.presentedViewController;
-
-        LSProbePanel *p = [LSProbePanel new];
-        p.text = text;
-        p.modalPresentationStyle = UIModalPresentationFullScreen;
-        [top presentViewController:p animated:YES completion:nil];
+        [win addSubview:btn];
+        NSLog(@"[LSProbe] 快照按钮已挂到右下角（红色相机图标）");
     });
 }
