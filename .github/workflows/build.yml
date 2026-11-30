@@ -52,10 +52,9 @@ jobs:
             -framework UIKit \
             -framework CoreGraphics \
             -framework CoreLocation \
-            -framework MapKit \
             -install_name "@rpath/LSHistory.dylib" \
             -o LSHistory-arm64.dylib \
-            src/LSHistory.m src/LSHistoryHook.m src/LSMapPicker.m
+            src/LSHistory.m src/LSHistoryHook.m
 
           echo "--- 正式版产物 ---"
           ls -lh LSHistory-arm64.dylib

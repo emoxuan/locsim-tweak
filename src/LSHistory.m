@@ -2,11 +2,119 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
+#pragma mark - 读取原 App 的收藏夹
+
+/// 原 App 把位置列表存在 UserDefaults 的 `datas` 键里
+///
+/// 探针实测出来的结构（48 条示例）：
+///   datas = [
+///     { la = 32.877135, lo = 120.161367, faking = "1",
+///       remark = "梓辛村村委会", uid = "074D28D5-...", date = "" },
+///     ...
+///   ]
+///
+/// 注意：原 App 每模拟一次就追加一条，从不按坐标去重，
+/// 所以大量记录的坐标完全相同、remark 都是「无」。
+///
+/// 本插件不再自己存一份，直接读它 ——
+/// 你在原 App 里加的位置，这里立刻能看到。
+@interface LSAppPlaces : NSObject
+
++ (instancetype)shared;
+
+/// 有备注的位置（remark 不是「无」且非空），按原顺序
+- (NSArray<LSPlace *> *)namedPlaces;
+
+/// 全部记录条数，用于界面提示
+- (NSUInteger)totalCount;
+
+- (void)reload;
+
+@end
+
+@implementation LSAppPlaces {
+    NSArray *_raw;
+}
+
++ (instancetype)shared {
+    static LSAppPlaces *s;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ s = [LSAppPlaces new]; });
+    return s;
+}
+
+- (instancetype)init {
+    if (self = [super init]) {
+        [self reload];
+    }
+    return self;
+}
+
+- (void)reload {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    id v = [ud objectForKey:@"datas"];
+
+    // 原 App 可能存成数组，也可能存成 JSON 字符串，都兼容
+    if ([v isKindOfClass:[NSArray class]]) {
+        _raw = v;
+    } else if ([v isKindOfClass:[NSString class]]) {
+        NSData *d = [(NSString *)v dataUsingEncoding:NSUTF8StringEncoding];
+        id parsed = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+        _raw = [parsed isKindOfClass:[NSArray class]] ? parsed : @[];
+    } else {
+        _raw = @[];
+    }
+
+    LSLOG(@"读到 datas %lu 条", (unsigned long)_raw.count);
+}
+
+- (NSUInteger)totalCount {
+    return _raw.count;
+}
+
+- (NSArray<LSPlace *> *)namedPlaces {
+    NSMutableArray<LSPlace *> *out = [NSMutableArray array];
+    NSMutableSet<NSString *> *seenCoord = [NSMutableSet set];
+
+    for (id item in _raw) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *d = item;
+
+        id laObj = d[@"la"], loObj = d[@"lo"];
+        if (!laObj || !loObj) continue;
+
+        double la = [laObj doubleValue];
+        double lo = [loObj doubleValue];
+        if (fabs(la) < 1e-9 && fabs(lo) < 1e-9) continue;
+        if (fabs(la) > 90.0 || fabs(lo) > 180.0) continue;
+
+        // 只保留有意义的备注
+        NSString *remark = d[@"remark"];
+        if (![remark isKindOfClass:[NSString class]]) remark = @"";
+        remark = [remark stringByTrimmingCharactersInSet:
+                  [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+
+        if (remark.length == 0 || [remark isEqualToString:@"无"]) continue;
+
+        // 同坐标只留第一条，原 App 里重复太多
+        NSString *key = [NSString stringWithFormat:@"%.6f,%.6f", la, lo];
+        if ([seenCoord containsObject:key]) continue;
+        [seenCoord addObject:key];
+
+        LSPlace *p = [LSPlace placeWithName:remark latitude:la longitude:lo];
+        [out addObject:p];
+    }
+
+    LSLOG(@"有备注且去重后 %lu 条", (unsigned long)out.count);
+    return out;
+}
+
+@end
+
 #pragma mark - LSPlace
 
 @implementation LSPlace
 
-/// 走 NSSecureCoding 要求实现这个
 + (BOOL)supportsSecureCoding {
     return YES;
 }
@@ -49,101 +157,10 @@
 
 @end
 
-#pragma mark - LSPlaceStore
-
-static NSString *const kLSPlacesKey = @"lsHistory.places.v1";
-
-@implementation LSPlaceStore {
-    NSMutableArray<LSPlace *> *_cache;
-}
-
-+ (instancetype)shared {
-    static LSPlaceStore *s;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ s = [LSPlaceStore new]; });
-    return s;
-}
-
-- (instancetype)init {
-    if (self = [super init]) {
-        _cache = [self loadFromDisk];
-    }
-    return self;
-}
-
-- (NSArray<LSPlace *> *)loadFromDisk {
-    NSData *data = [[NSUserDefaults standardUserDefaults] objectForKey:kLSPlacesKey];
-    if (![data isKindOfClass:[NSData class]]) return [NSMutableArray array];
-
-    // 先尝试新版（NSSecureCoding 的 LSPlace），失败再退回属性列表
-    NSError *err = nil;
-    NSSet *classes = [NSSet setWithObjects:[NSArray class], [LSPlace class], nil];
-    NSArray *arr = [NSKeyedUnarchiver unarchivedObjectOfClasses:classes
-                                                       fromData:data
-                                                          error:&err];
-    if (arr) return [arr mutableCopy];
-
-    LSLOG(@"读取失败：%@", err.localizedDescription);
-    return [NSMutableArray array];
-}
-
-- (void)persist {
-    NSError *err = nil;
-    NSData *data = [NSKeyedArchiver archivedDataWithRootObject:_cache
-                                        requiringSecureCoding:NO
-                                                        error:&err];
-    if (data) {
-        [[NSUserDefaults standardUserDefaults] setObject:data forKey:kLSPlacesKey];
-    } else {
-        LSLOG(@"保存失败：%@", err.localizedDescription);
-    }
-}
-
-- (NSArray<LSPlace *> *)allPlaces {
-    return [_cache copy];
-}
-
-- (void)addPlace:(LSPlace *)place {
-    if (!place) return;
-
-    // 同名同坐标不重复添加
-    for (LSPlace *p in _cache) {
-        if (fabs(p.latitude - place.latitude) < 1e-7 &&
-            fabs(p.longitude - place.longitude) < 1e-7) {
-            p.name = place.name;
-            [self persist];
-            return;
-        }
-    }
-    [_cache insertObject:place atIndex:0];
-    [self persist];
-}
-
-- (void)removePlaceAtIndex:(NSUInteger)index {
-    if (index >= _cache.count) return;
-    [_cache removeObjectAtIndex:index];
-    [self persist];
-}
-
-- (void)renamePlaceAtIndex:(NSUInteger)index to:(NSString *)name {
-    if (index >= _cache.count) return;
-    _cache[index].name = name;
-    [self persist];
-}
-
-- (void)clearAll {
-    [_cache removeAllObjects];
-    [self persist];
-}
-
-@end
-
-#pragma mark - LSLocationDriver
+#pragma mark - 定位驱动
 
 @implementation LSLocationDriver {
     Class _simClass;
-    BOOL _useCoordinateStruct;   // startLocationSimulation:longitude: 的签名变体
-    BOOL _detected;
 }
 
 + (instancetype)shared {
@@ -157,7 +174,7 @@ static NSString *const kLSPlacesKey = @"lsHistory.places.v1";
     if (self = [super init]) {
         _simClass = NSClassFromString(@"CLSimulationManager");
         if (!_simClass) {
-            LSLOG(@"找不到 CLSimulationManager，定位功能不可用");
+            LSLOG(@"找不到 CLSimulationManager");
         } else {
             LSLOG(@"CLSimulationManager 已就绪");
         }
@@ -169,31 +186,24 @@ static NSString *const kLSPlacesKey = @"lsHistory.places.v1";
     return _simClass != nil;
 }
 
+/// CLSimulationManager 没有 defaultManager/sharedManager，
+/// 实例是这个点号类自己 new 出来的（探针确认三个单例方法都不存在）。
 - (id)simulationManager {
     if (!_simClass) return nil;
-    // 这个类通常用 defaultManager 拿单例
-    if ([_simClass respondsToSelector:NSSelectorFromString(@"defaultManager")]) {
-        id m = ((id(*)(id, SEL))objc_msgSend)(_simClass,
-                                             NSSelectorFromString(@"defaultManager"));
-        if (m) return m;
-    }
-    // 退而求其次：sharedManager / new
-    for (NSString *sel in @[@"sharedManager", @"sharedInstance"]) {
-        if ([_simClass respondsToSelector:NSSelectorFromString(sel)]) {
-            id m = ((id(*)(id, SEL))objc_msgSend)(_simClass, NSSelectorFromString(sel));
-            if (m) return m;
-        }
-    }
     return ((id(*)(id, SEL))objc_msgSend)(_simClass, @selector(new));
 }
 
-/// 按真实类型编码调用定位
+/// 按真实 API 顺序切位置
 ///
-/// 这是关键改动：不再靠 selector 名字猜参数。
-/// method_getTypeEncoding 会返回类似
-///   "v40@0:8d16d24"                       → 两个 double
-///   "v48@0:8{CLLocationCoordinate2D=dd}16" → 一个结构体
-/// 从编码里的字符就能确定该怎么调。
+/// 探针打出来的方法列表说明真相：
+///   - startLocationSimulation      ← 无参数
+///   - appendSimulatedLocation:     ← 收一个坐标
+///   - clearSimulatedLocations
+///   - stopLocationSimulation
+///
+/// 所以正确顺序是：clear → append(坐标) → start。
+/// 之前我调的 startLocationSimulation:longitude: 根本不存在，
+/// 属于凭方法名猜测，是错的。
 - (BOOL)applyLatitude:(double)latitude longitude:(double)longitude {
     id mgr = [self simulationManager];
     if (!mgr) {
@@ -202,86 +212,47 @@ static NSString *const kLSPlacesKey = @"lsHistory.places.v1";
         return NO;
     }
 
-    // 先清空旧点，避免叠加
-    SEL clear = NSSelectorFromString(@"clearSimulatedLocations");
+    SEL clear  = NSSelectorFromString(@"clearSimulatedLocations");
+    SEL append = NSSelectorFromString(@"appendSimulatedLocation:");
+    SEL start  = NSSelectorFromString(@"startLocationSimulation");
+
+    if (![mgr respondsToSelector:append] || ![mgr respondsToSelector:start]) {
+        _lastAttempt = @"缺少 appendSimulatedLocation: 或 startLocationSimulation";
+        LSLOG(@"%@", _lastAttempt);
+        return NO;
+    }
+
+    // 1. 清掉旧点
     if ([mgr respondsToSelector:clear]) {
         ((void(*)(id, SEL))objc_msgSend)(mgr, clear);
     }
 
-    // 候选方法，按优先级
-    NSArray<NSString *> *candidates = @[
-        @"startLocationSimulation:longitude:",
-        @"setLocationWithLatitude:longitude:",
-        @"startLocationSimulation:",
-        @"setSimulatedLocation:"
-    ];
+    // 2. 追加新坐标
+    CLLocationCoordinate2D coord = CLLocationCoordinate2DMake(latitude, longitude);
+    CLLocation *loc = [[CLLocation alloc] initWithLatitude:coord.latitude
+                                                 longitude:coord.longitude];
 
-    for (NSString *name in candidates) {
-        SEL sel = NSSelectorFromString(name);
-        if (![mgr respondsToSelector:sel]) continue;
+    // 看类型编码确认它要 CLLocation 还是结构体
+    Method m = class_getInstanceMethod([mgr class], append);
+    const char *enc = m ? method_getTypeEncoding(m) : NULL;
+    NSString *encStr = enc ? [NSString stringWithUTF8String:enc] : @"";
+    BOOL takesStruct = [encStr containsString:@"{"];
 
-        Method m = class_getInstanceMethod([mgr class], sel);
-        const char *enc = m ? method_getTypeEncoding(m) : NULL;
-        NSString *encStr = enc ? [NSString stringWithUTF8String:enc] : @"(无编码)";
-
-        // 数一下参数里的 double 和结构体
-        NSString *argPart = encStr;
-        NSRange colon = [encStr rangeOfString:@":"];
-        if (colon.location != NSNotFound) {
-            argPart = [encStr substringFromIndex:colon.location + 1];
-        }
-
-        BOOL hasStruct = [argPart containsString:@"{"];
-        NSUInteger dCount = 0;
-        for (NSUInteger i = 0; i < argPart.length; i++) {
-            if ([argPart characterAtIndex:i] == 'd') dCount++;
-        }
-
-        LSLOG(@"尝试 %@，编码 %@（double=%lu 结构体=%@）",
-              name, encStr, (unsigned long)dCount, hasStruct ? @"有" : @"无");
-
-        // 两个参数的情况
-        if ([name isEqualToString:@"startLocationSimulation:longitude:"] ||
-            [name isEqualToString:@"setLocationWithLatitude:longitude:"]) {
-
-            if (hasStruct) {
-                // 少见：两个结构体参数，按第一个是坐标处理
-                CLLocationCoordinate2D c = CLLocationCoordinate2DMake(latitude, longitude);
-                ((void(*)(id, SEL, CLLocationCoordinate2D, CLLocationCoordinate2D))
-                    objc_msgSend)(mgr, sel, c, c);
-                _lastAttempt = [NSString stringWithFormat:@"%@ (结构体×2)", name];
-            } else {
-                ((void(*)(id, SEL, double, double))
-                    objc_msgSend)(mgr, sel, latitude, longitude);
-                _lastAttempt = [NSString stringWithFormat:@"%@ (double×2)", name];
-            }
-            LSLOG(@"已调用 %@", _lastAttempt);
-            return YES;
-        }
-
-        // 单参数的情况
-        if ([name isEqualToString:@"startLocationSimulation:"] ||
-            [name isEqualToString:@"setSimulatedLocation:"]) {
-
-            if (hasStruct) {
-                CLLocationCoordinate2D c = CLLocationCoordinate2DMake(latitude, longitude);
-                ((void(*)(id, SEL, CLLocationCoordinate2D))objc_msgSend)(mgr, sel, c);
-                _lastAttempt = [NSString stringWithFormat:@"%@ (结构体)", name];
-            } else if (dCount >= 1) {
-                // 只有一个 double，可能只收纬度，经度另想办法 —— 仍按一个 double 调
-                ((void(*)(id, SEL, double))objc_msgSend)(mgr, sel, latitude);
-                _lastAttempt = [NSString stringWithFormat:@"%@ (单 double，可能不完整)", name];
-            } else {
-                continue;
-            }
-            LSLOG(@"已调用 %@", _lastAttempt);
-            return YES;
-        }
+    if (takesStruct) {
+        ((void(*)(id, SEL, CLLocationCoordinate2D))objc_msgSend)(mgr, append, coord);
+        _lastAttempt = @"append(结构体)";
+    } else {
+        ((void(*)(id, SEL, id))objc_msgSend)(mgr, append, loc);
+        _lastAttempt = @"append(CLLocation)";
     }
+    LSLOG(@"%@ 编码=%@", _lastAttempt, encStr);
 
-    _lastAttempt = @"没有匹配的定位方法";
-    LSLOG(@"%@", _lastAttempt);
-    return NO;
+    // 3. 启动
+    ((void(*)(id, SEL))objc_msgSend)(mgr, start);
+    LSLOG(@"已启动模拟 %.6f, %.6f", latitude, longitude);
+
+    _lastAttempt = [NSString stringWithFormat:@"已切换（%@）", _lastAttempt];
+    return YES;
 }
 
 - (void)stop {
@@ -290,41 +261,29 @@ static NSString *const kLSPlacesKey = @"lsHistory.places.v1";
     SEL stop = NSSelectorFromString(@"stopLocationSimulation");
     if ([mgr respondsToSelector:stop]) {
         ((void(*)(id, SEL))objc_msgSend)(mgr, stop);
-        LSLOG(@"已停止模拟");
+        LSLOG(@"已停止");
     }
 }
 
-/// 诊断：把 CLSimulationManager 的方法和类型编码全列出来
 - (NSString *)diagnostics {
     NSMutableString *out = [NSMutableString string];
-
     Class cls = NSClassFromString(@"CLSimulationManager");
-    [out appendFormat:@"CLSimulationManager: %@\n", cls ? @"找到" : @"没找到"];
+    [out appendFormat:@"CLSimulationManager: %@\n\n", cls ? @"找到" : @"没找到"];
     if (!cls) return out;
 
-    id mgr = [self simulationManager];
-    [out appendFormat:@"实例: %@\n\n", mgr ? NSStringFromClass([mgr class]) : @"nil"];
+    [out appendFormat:@"datas 原始条数: %lu\n",
+        (unsigned long)[[LSAppPlaces shared] totalCount]];
+    [out appendFormat:@"有备注且去重后: %lu\n\n",
+        (unsigned long)[[LSAppPlaces shared] namedPlaces].count];
 
     [out appendString:@"--- 实例方法（含类型编码）---\n"];
     unsigned int n = 0;
     Method *list = class_copyMethodList(cls, &n);
     for (unsigned int i = 0; i < n; i++) {
-        SEL s = method_getName(list[i]);
         const char *e = method_getTypeEncoding(list[i]);
-        [out appendFormat:@"  %s\n      %s\n",
-            sel_getName(s), e ? e : "?"];
+        [out appendFormat:@"  %s\n      %s\n", sel_getName(method_getName(list[i])), e ? e : "?"];
     }
     free(list);
-
-    [out appendString:@"\n--- 类方法 ---\n"];
-    unsigned int m = 0;
-    Method *clist = class_copyMethodList(object_getClass(cls), &m);
-    for (unsigned int i = 0; i < m; i++) {
-        SEL s = method_getName(clist[i]);
-        [out appendFormat:@"  %s\n", sel_getName(s)];
-    }
-    free(clist);
-
     return out;
 }
 

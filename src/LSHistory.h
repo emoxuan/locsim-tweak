@@ -45,57 +45,44 @@ NS_ASSUME_NONNULL_BEGIN
 
 @end
 
-/// 记录存储（NSUserDefaults）
-@interface LSPlaceStore : NSObject
+/// 读取原 App 的收藏夹
+///
+/// 不自己另存一份：直接读 UserDefaults 的 `datas` 键。
+/// 你在原 App 里的位置，这里立刻就能看到。
+@interface LSAppPlaces : NSObject
 
 + (instancetype)shared;
 
-- (NSArray<LSPlace *> *)allPlaces;
-- (void)addPlace:(LSPlace *)place;
-- (void)removePlaceAtIndex:(NSUInteger)index;
-- (void)renamePlaceAtIndex:(NSUInteger)index to:(NSString *)name;
-- (void)clearAll;
+/// 有备注的位置（remark 不是「无」），同类坐标自动去重
+- (NSArray<LSPlace *> *)namedPlaces;
+
+/// 原始记录总条数，用于提示
+- (NSUInteger)totalCount;
+
+- (void)reload;
 
 @end
 
 /// 定位调用封装
 ///
-/// 这个 App 用 CLSimulationManager（私有类）模拟定位，
-/// 关键方法名是 startLocationSimulation:longitude:。
+/// 探针实测的方法列表：
+///   - startLocationSimulation        （无参数）
+///   - appendSimulatedLocation:       （一个坐标）
+///   - clearSimulatedLocations
+///   - stopLocationSimulation
 ///
-/// 之前靠 selector 名字猜参数类型（两个 double 还是一个结构体），
-/// 这个做法不可靠。现在改成运行时读 method_getTypeEncoding，
-/// 从编码里直接看出参数是 d（double）还是 {...}（结构体），
-/// 按真实签名调用。
+/// 正确顺序：clear → append(坐标) → start。
 @interface LSLocationDriver : NSObject
 
 + (instancetype)shared;
 
-/// 是否可用的定位驱动
 @property (nonatomic, readonly) BOOL available;
-
-/// 最近一次调用的说明，失败时展示给用户
 @property (nonatomic, copy, readonly) NSString *lastAttempt;
 
-/// 切到指定坐标
 - (BOOL)applyLatitude:(double)latitude longitude:(double)longitude;
-
-/// 停止模拟
 - (void)stop;
 
-/// 诊断文本：CLSimulationManager 的全部方法与类型编码
 - (NSString *)diagnostics;
-
-@end
-
-/// 地图选点
-///
-/// 手填经纬度对普通用户不友好——大部分人根本不知道自己的坐标。
-/// 这里提供一个地图界面，点击或长按地图放置大头针，直接取坐标。
-@interface LSMapPickerController : UIViewController
-
-/// 选完回调，取消时不调用
-@property (nonatomic, copy) void (^onPick)(double latitude, double longitude);
 
 @end
 

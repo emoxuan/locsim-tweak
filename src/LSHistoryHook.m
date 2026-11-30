@@ -14,11 +14,10 @@
 
 #pragma mark - 悬浮按钮
 
-/// 挂在主界面右下角的圆形按钮
+/// 挂在主界面左下角的圆形按钮
 ///
-/// 之所以用 UIWindow 而不是往某个 ViewController 的 view 上加：
-/// 这个 App 的界面层级我没法在 Windows 上验证，
-/// 挂 window 层最不容易被它自己的布局冲掉。
+/// 放左边是因为原 App 右下角有「重置当前位置」按钮，
+/// 放右边会挡住它。
 @interface LSFloatingButton : UIButton
 @end
 
@@ -50,28 +49,39 @@
 
 #pragma mark - 位置列表
 
+/// 只读原 App 的收藏夹，不自己存
+///
+/// 你在原 App 里加的位置，这里立刻能看到；
+/// 这里切位置，等于替你在原 App 里点「开始定位」。
 @interface LSPlaceListController : UITableViewController
+@property (nonatomic, strong) NSArray<LSPlace *> *places;
 @end
 
 @implementation LSPlaceListController
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"我的位置";
+    self.title = @"常用位置";
     self.tableView.rowHeight = 62;
 
-    UIBarButtonItem *add =
-        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
-                                                      target:self
-                                                      action:@selector(saveCurrent)];
-
-    // 切换失败时，这里能看到 CLSimulationManager 的真实方法签名。
-    // 和 + 并排放右侧，左边留给「关闭」。
+    // 诊断入口留着，出问题时能看真实方法签名
     UIBarButtonItem *diag =
-        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCompose
-                                                      target:self
-                                                      action:@selector(showDiagnostics)];
-    self.navigationItem.rightBarButtonItems = @[diag, add];
+        [[UIBarButtonItem alloc] initWithTitle:@"诊断"
+                                         style:UIBarButtonItemStylePlain
+                                        target:self
+                                        action:@selector(showDiagnostics)];
+    self.navigationItem.rightBarButtonItem = diag;
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self reloadPlaces];
+}
+
+- (void)reloadPlaces {
+    [[LSAppPlaces shared] reload];
+    self.places = [[LSAppPlaces shared] namedPlaces];
+    [self.tableView reloadData];
 }
 
 - (void)showDiagnostics {
@@ -102,120 +112,25 @@
     [self.navigationController pushViewController:vc animated:YES];
 }
 
-/// 「保存位置」
-///
-/// 手填经纬度对普通用户不友好——大部分人不知道自己的坐标。
-/// 改成先在地图上选点，选完再让用户起名字。
-- (void)saveCurrent {
-    LSMapPickerController *picker = [LSMapPickerController new];
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:picker];
-
-    picker.navigationItem.leftBarButtonItem =
-        [[UIBarButtonItem alloc] initWithTitle:@"取消"
-                                         style:UIBarButtonItemStylePlain
-                                        target:self
-                                        action:@selector(dismissPicker)];
-
-    __weak typeof(self) weakSelf = self;
-    __weak typeof(nav) weakNav = nav;
-
-    picker.onPick = ^(double lat, double lng) {
-        // 地图选完自动收起地图，改问名字
-        [weakNav dismissViewControllerAnimated:YES completion:^{
-            __strong typeof(weakSelf) self = weakSelf;
-            [self askNameForLatitude:lat longitude:lng];
-        }];
-    };
-
-    [self presentViewController:nav animated:YES completion:nil];
-}
-
-- (void)dismissPicker {
-    [self dismissViewControllerAnimated:YES completion:nil];
-}
-
-/// 坐标拿到了，只剩起名字
-///
-/// 先反查地址，把「城市+街道」作为默认名字填进去，
-/// 用户不改也能看懂这是哪儿。
-- (void)askNameForLatitude:(double)lat longitude:(double)lng {
-    NSString *fallback = [NSString stringWithFormat:@"位置 %lu",
-                          (unsigned long)[[LSPlaceStore shared] allPlaces].count + 1];
-
-    CLLocation *loc = [[CLLocation alloc] initWithLatitude:lat longitude:lng];
-    CLGeocoder *geo = [CLGeocoder new];
-
-    [geo reverseGeocodeLocation:loc completionHandler:^(NSArray<CLPlacemark *> *marks, NSError *err) {
-        NSString *suggested = fallback;
-
-        CLPlacemark *pm = marks.firstObject;
-        if (pm) {
-            NSMutableArray<NSString *> *parts = [NSMutableArray array];
-            // 优先用中文地名
-            NSString *area = pm.locality ?: pm.subAdministrativeArea ?: pm.administrativeArea;
-            if (area.length) [parts addObject:area];
-            if (pm.subLocality.length) [parts addObject:pm.subLocality];
-            if (pm.name.length && ![parts containsObject:pm.name]) {
-                // name 往往是「街道门牌」，太长就截断
-                NSString *n = pm.name;
-                if (n.length > 18) n = [n substringToIndex:18];
-                [parts addObject:n];
-            }
-            if (parts.count) suggested = [parts componentsJoinedByString:@" "];
-        }
-
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self presentNameAlertWithSuggestion:suggested
-                                            fallback:fallback
-                                                  lat:lat
-                                                  lng:lng];
-        });
-    }];
-}
-
-- (void)presentNameAlertWithSuggestion:(NSString *)suggested
-                                  fallback:(NSString *)fallback
-                                        lat:(double)lat
-                                        lng:(double)lng {
-    UIAlertController *alert =
-        [UIAlertController alertControllerWithTitle:@"给这个位置起个名字"
-                                            message:[NSString stringWithFormat:@"%.6f, %.6f", lat, lng]
-                                     preferredStyle:UIAlertControllerStyleAlert];
-
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"比如「公司」「家」";
-        tf.text = suggested.length ? suggested : fallback;
-        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
-    }];
-
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
-                                              style:UIAlertActionStyleCancel
-                                            handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"保存"
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *a) {
-        NSString *name = alert.textFields[0].text ?: fallback;
-        if (name.length == 0) name = fallback;
-
-        [[LSPlaceStore shared] addPlace:[LSPlace placeWithName:name
-                                                      latitude:lat
-                                                     longitude:lng]];
-        [self.tableView reloadData];
-    }]];
-
-    [self presentViewController:alert animated:YES completion:nil];
-}
-
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s {
-    return [[LSPlaceStore shared] allPlaces].count;
+    return (NSInteger)self.places.count;
 }
 
-/// 空列表时给个引导，不然用户不知道怎么办
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if ([[LSPlaceStore shared] allPlaces].count == 0) {
-        return @"还没有保存的位置。点右上角 + 在地图上选一个位置存下来。";
+    NSUInteger total = [[LSAppPlaces shared] totalCount];
+    NSUInteger named = self.places.count;
+
+    if (named == 0) {
+        if (total == 0) {
+            return @"原 App 里还没有位置。先在它自己的收藏夹里加几个（记得填备注），这里就会出现。";
+        }
+        return [NSString stringWithFormat:
+                @"原 App 里有 %lu 条记录，但都没有备注名，所以不显示。\n去原 App 里给它们改个备注就能出现在这里。",
+                (unsigned long)total];
     }
-    return @"点某一行直接切换过去；左滑可以改名或删除。";
+    return [NSString stringWithFormat:
+            @"只显示有备注的位置（共 %lu 条，去重后 %lu 个）。点一下直接切过去。",
+            (unsigned long)total, (unsigned long)named];
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
@@ -226,13 +141,13 @@
                                       reuseIdentifier:cid];
     }
 
-    NSArray<LSPlace *> *places = [[LSPlaceStore shared] allPlaces];
-    if (ip.row < (NSInteger)places.count) {
-        LSPlace *p = places[ip.row];
+    if (ip.row < (NSInteger)self.places.count) {
+        LSPlace *p = self.places[ip.row];
         cell.textLabel.text = p.name;
         cell.detailTextLabel.text = [p coordinateText];
         cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        // 不用箭头，点一下就直接切，不给「还要再点一次」的暗示
+        cell.accessoryType = UITableViewCellAccessoryNone;
     }
     return cell;
 }
@@ -240,10 +155,9 @@
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [tv deselectRowAtIndexPath:ip animated:YES];
 
-    NSArray<LSPlace *> *places = [[LSPlaceStore shared] allPlaces];
-    if (ip.row >= (NSInteger)places.count) return;
+    if (ip.row >= (NSInteger)self.places.count) return;
 
-    LSPlace *p = places[ip.row];
+    LSPlace *p = self.places[ip.row];
     BOOL ok = [[LSLocationDriver shared] applyLatitude:p.latitude longitude:p.longitude];
 
     if (ok) {
@@ -252,55 +166,9 @@
             [LSHistoryEntry toastInKeyWindow:msg];
         }];
     } else {
-        [LSHistoryEntry toastInKeyWindow:@"切换失败，详见日志"];
+        NSString *detail = [[LSLocationDriver shared] lastAttempt] ?: @"未知原因";
+        [LSHistoryEntry toastInKeyWindow:[NSString stringWithFormat:@"切换失败：%@", detail]];
     }
-}
-
-- (UISwipeActionsConfiguration *)tableView:(UITableView *)tv
-    trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)ip {
-
-    NSArray<LSPlace *> *places = [[LSPlaceStore shared] allPlaces];
-    if (ip.row >= (NSInteger)places.count) return nil;
-    LSPlace *p = places[ip.row];
-
-    __weak typeof(self) weakSelf = self;
-
-    UIContextualAction *del =
-        [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive
-                                                title:@"删除"
-                                              handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
-        __strong typeof(weakSelf) self = weakSelf;
-        [[LSPlaceStore shared] removePlaceAtIndex:ip.row];
-        [self.tableView reloadData];
-        done(YES);
-    }];
-
-    UIContextualAction *rename =
-        [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal
-                                                title:@"改名"
-                                              handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
-        __strong typeof(weakSelf) self = weakSelf;
-        UIAlertController *al =
-            [UIAlertController alertControllerWithTitle:@"改名字"
-                                                message:nil
-                                         preferredStyle:UIAlertControllerStyleAlert];
-        [al addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.text = p.name; }];
-        [al addAction:[UIAlertAction actionWithTitle:@"取消"
-                                               style:UIAlertActionStyleCancel
-                                             handler:nil]];
-        [al addAction:[UIAlertAction actionWithTitle:@"保存"
-                                               style:UIAlertActionStyleDefault
-                                             handler:^(UIAlertAction *x) {
-            [[LSPlaceStore shared] renamePlaceAtIndex:ip.row
-                                                   to:al.textFields[0].text ?: p.name];
-            [self.tableView reloadData];
-        }]];
-        [self presentViewController:al animated:YES completion:nil];
-        done(YES);
-    }];
-
-    rename.backgroundColor = [UIColor systemBlueColor];
-    return [UISwipeActionsConfiguration configurationWithActions:@[del, rename]];
 }
 
 @end
@@ -386,25 +254,23 @@
         [[UIBarButtonItem alloc] initWithTitle:@"关闭"
                                          style:UIBarButtonItemStyleDone
                                         target:self
-                                        action:@selector(dismissPresented)];
+                                        action:@selector:dismissPresented];
 
     [root presentViewController:nav animated:YES completion:nil];
 }
 
 - (void)dismissPresented {
-    UIViewController *root = [LSHistoryEntry topViewController];
-    [root dismissViewControllerAnimated:YES completion:nil];
+    UIWindow *win = [LSHistoryEntry keyWindow];
+    [win.rootViewController dismissViewControllerAnimated:YES completion:nil];
 }
 
 @end
 
 #pragma mark - 插件入口
 
-/// TrollFools 注入的 dylib 在 App 启动时由 dyld 加载，
-/// __attribute__((constructor)) 是最可靠的入口点。
 __attribute__((constructor))
 static void LSHistoryInit(void) {
-    LSLOG(@"插件已加载 v1.0");
+    LSLOG(@"插件已加载 v2.0（读原 App 收藏夹）");
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
@@ -420,8 +286,6 @@ static void LSHistoryInit(void) {
                 action:@selector(showList)
       forControlEvents:UIControlEventTouchUpInside];
 
-        // 放左下角。原 App 右下角有「重置当前位置」按钮，
-        // 放右边会挡住它。
         CGFloat bottomInset = 90;
         if (@available(iOS 11.0, *)) {
             bottomInset = win.safeAreaInsets.bottom + 90;
