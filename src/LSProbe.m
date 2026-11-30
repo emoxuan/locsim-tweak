@@ -1,11 +1,15 @@
 //
-//  LSProbe.m
-//  探针版：把探测结果直接显示在屏幕上
+//  LSProbe.m  （第二版：抓运行时对象状态）
 //
-//  为什么不用 Console.app：
-//  开发机是 Windows，没有 Mac 的 Console，也没有 Xcode 的 Devices 窗口。
-//  所以改成「启动后 2 秒弹一个全屏文本面板」，截图就能看，
-//  同时把同样的内容写一份到沙盒文件，万一界面弹不出来还有兜底。
+//  目的变了：
+//  前两版只 dump 类的方法列表，但我需要的是「运行时那个实例里存了什么」。
+//  具体要查：
+//    1. MMMainViewController / MMMapMenuView 的成员变量 —— 图标状态从哪来
+//    2. LSUserDefaultsManager 的成员变量 —— 内存里那份 datas 在哪
+//    3. GPSManager 的成员变量 —— 是否有 isFaking 之类的标记
+//
+//  重点：如果原 App 在内存里维护状态、落盘时覆盖 UserDefaults，
+//  那我改 UserDefaults 就会被冲掉，必须改内存里那份。
 //
 
 #import <Foundation/Foundation.h>
@@ -15,81 +19,98 @@
 
 static NSMutableString *gLog = nil;
 
-/// 把任意对象转成可读文本，控制长度
-static NSString *LSProbeDescribe(id v, int depth) {
-    if (!v || v == [NSNull null]) return @"(null)";
-
-    if ([v isKindOfClass:[NSString class]]) {
-        NSString *s = v;
-        if (s.length > 200) s = [[s substringToIndex:200] stringByAppendingString:@"…"];
-        return [NSString stringWithFormat:@"\"%@\"", s];
-    }
-    if ([v isKindOfClass:[NSNumber class]]) {
-        return [v stringValue];
-    }
-    if ([v isKindOfClass:[NSData class]]) {
-        NSData *d = v;
-        NSString *hex = [d subdataWithRange:NSMakeRange(0, MIN((NSUInteger)48, d.length))]
-            .description ?: @"";
-        // 尝试当 plist 解
-        id inner = [NSPropertyListSerialization propertyListWithData:d
-                                                            options:NSPropertyListImmutable
-                                                             format:NULL
-                                                              error:nil];
-        if (inner) {
-            return [NSString stringWithFormat:@"<NSData %lu B，可解为 plist> %@",
-                    (unsigned long)d.length, LSProbeDescribe(inner, depth + 1)];
-        }
-        return [NSString stringWithFormat:@"<NSData %lu B> %@", (unsigned long)d.length, hex];
-    }
-    if ([v isKindOfClass:[NSArray class]]) {
-        NSArray *a = v;
-        NSMutableString *m = [NSMutableString stringWithFormat:@"<NSArray %lu>", (unsigned long)a.count];
-        NSUInteger max = MIN(a.count, (NSUInteger)12);
-        for (NSUInteger i = 0; i < max; i++) {
-            [m appendFormat:@"\n        [%lu] %@", (unsigned long)i, LSProbeDescribe(a[i], depth + 1)];
-        }
-        if (a.count > max) [m appendFormat:@"\n        …还有 %lu 项", (unsigned long)(a.count - max)];
-        return m;
-    }
-    if ([v isKindOfClass:[NSDictionary class]]) {
-        NSDictionary *d = v;
-        NSMutableString *m = [NSMutableString stringWithFormat:@"<NSDictionary %lu>", (unsigned long)d.count];
-        NSUInteger max = MIN(d.count, (NSUInteger)15);
-        NSUInteger i = 0;
-        for (id k in d) {
-            if (i++ >= max) break;
-            [m appendFormat:@"\n        %@ = %@", k, LSProbeDescribe(d[k], depth + 1)];
-        }
-        if (d.count > max) [m appendFormat:@"\n        …还有 %lu 项", (unsigned long)(d.count - max)];
-        return m;
-    }
-    NSString *s = [v description];
-    if (s.length > 200) s = [[s substringToIndex:200] stringByAppendingString:@"…"];
-    return s;
-}
-
 static void LSProbeAppend(NSString *fmt, ...) {
     if (!gLog) gLog = [NSMutableString string];
-
     va_list ap;
     va_start(ap, fmt);
     NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
-
     [gLog appendString:s];
     [gLog appendString:@"\n"];
     NSLog(@"[LSProbe] %@", s);
 }
 
-/// 把日志写到沙盒，防止界面弹不出来时看不到
-static void LSProbeFlush(NSString *text) {
-    NSString *dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
-                                                        NSUserDomainMask, YES).firstObject;
-    if (!dir) return;
-    NSString *path = [dir stringByAppendingPathComponent:@"lsprobe.log"];
-    [text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    NSLog(@"[LSProbe] 日志已写入 %@", path);
+static NSString *LSDescribe(id v) {
+    if (!v || v == [NSNull null]) return @"(null)";
+    if ([v isKindOfClass:[NSString class]]) {
+        NSString *s = v;
+        if (s.length > 120) s = [[s substringToIndex:120] stringByAppendingString:@"…"];
+        return [NSString stringWithFormat:@"\"%@\"", s];
+    }
+    if ([v isKindOfClass:[NSNumber class]]) return [v stringValue];
+    if ([v isKindOfClass:[NSArray class]]) {
+        NSArray *a = v;
+        NSMutableString *m = [NSMutableString stringWithFormat:@"<NSArray %lu>", (unsigned long)a.count];
+        for (NSUInteger i = 0; i < MIN(a.count, (NSUInteger)3); i++) {
+            [m appendFormat:@"\n          [%lu] %@", (unsigned long)i, LSDescribe(a[i])];
+        }
+        return m;
+    }
+    if ([v isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *d = v;
+        NSMutableString *m = [NSMutableString stringWithFormat:@"<NSDictionary %lu>", (unsigned long)d.count];
+        NSUInteger i = 0;
+        for (id k in d) {
+            if (i++ >= 6) break;
+            [m appendFormat:@"\n          %@ = %@", k, LSDescribe(d[k])];
+        }
+        return m;
+    }
+    if ([v isKindOfClass:[NSData class]]) {
+        return [NSString stringWithFormat:@"<NSData %lu B>", (unsigned long)[(NSData *)v length]];
+    }
+    return [v description];
+}
+
+/// dump 一个类的实例变量名 + 类型
+static void LSDumpIvars(Class cls) {
+    unsigned int n = 0;
+    Ivar *ivars = class_copyIvarList(cls, &n);
+    LSProbeAppend(@"  -- %@ 的成员变量 (%u) --", NSStringFromClass(cls), n);
+    for (unsigned int i = 0; i < n; i++) {
+        const char *name = ivar_getName(ivars[i]);
+        const char *type = ivar_getTypeEncoding(ivars[i]);
+        LSProbeAppend(@"     %s   %s", name ? name : "?", type ? type : "?");
+    }
+    free(ivars);
+}
+
+/// dump 一个存活对象的实例变量值
+static void LSDumpObject(id obj, NSString *label) {
+    if (!obj) return;
+    Class cls = object_getClass(obj);
+    LSProbeAppend(@"");
+    LSProbeAppend(@"=== %@ (%@) ===", label, NSStringFromClass(cls));
+
+    unsigned int n = 0;
+    Ivar *ivars = class_copyIvarList(cls, &n);
+    for (unsigned int i = 0; i < n; i++) {
+        const char *name = ivar_getName(ivars[i]);
+        const char *type = ivar_getTypeEncoding(ivars[i]);
+        if (!name || !type) continue;
+
+        // 只读对象类型（@），基本类型跳过
+        if (type[0] != '@') {
+            LSProbeAppend(@"   %s (%s) = <基本类型>", name, type);
+            continue;
+        }
+        @try {
+            id v = [obj valueForKey:[NSString stringWithUTF8String:name]];
+            LSProbeAppend(@"   %s = %@", name, LSDescribe(v));
+        } @catch (NSException *e) {
+            LSProbeAppend(@"   %s = <读取失败>", name);
+        }
+    }
+    free(ivars);
+}
+
+/// 递归找视图层级里指定类的实例
+static void LSFindViews(UIView *root, NSMutableArray *out) {
+    if (!root) return;
+    [out addObject:root];
+    for (UIView *sub in root.subviews) {
+        LSFindViews(sub, out);
+    }
 }
 
 @interface LSProbePanel : UIViewController
@@ -106,23 +127,15 @@ static void LSProbeFlush(NSString *text) {
     tv.text = self.text;
     tv.editable = NO;
     tv.selectable = YES;
-    tv.font = [UIFont fontWithName:@"Menlo" size:11] ?: [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
+    tv.font = [UIFont fontWithName:@"Menlo" size:10]
+        ?: [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular];
     tv.textColor = [UIColor labelColor];
     tv.backgroundColor = [UIColor secondarySystemBackgroundColor];
     tv.translatesAutoresizingMaskIntoConstraints = NO;
-    tv.textContainerInset = UIEdgeInsetsMake(12, 10, 12, 10);
-    // 从顶部开始显示，别自动滚到中间
+    tv.textContainerInset = UIEdgeInsetsMake(10, 8, 10, 8);
     tv.contentOffset = CGPointZero;
     [self.view addSubview:tv];
 
-    UILabel *title = [UILabel new];
-    title.text = @"LSProbe 探针结果";
-    title.font = [UIFont boldSystemFontOfSize:17];
-    title.textAlignment = NSTextAlignmentCenter;
-    title.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:title];
-
-    // 两个按钮：导出（存成文件）+ 关闭
     UIButton *export = [UIButton buttonWithType:UIButtonTypeSystem];
     [export setTitle:@"导出文件" forState:UIControlStateNormal];
     export.titleLabel.font = [UIFont boldSystemFontOfSize:16];
@@ -135,7 +148,6 @@ static void LSProbeFlush(NSString *text) {
 
     UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
     [close setTitle:@"关闭" forState:UIControlStateNormal];
-    close.titleLabel.font = [UIFont systemFontOfSize:15];
     close.backgroundColor = [UIColor secondarySystemBackgroundColor];
     [close setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
     close.layer.cornerRadius = 10;
@@ -145,68 +157,41 @@ static void LSProbeFlush(NSString *text) {
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
-        [title.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
-        [title.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
-        [title.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
-
         [close.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
         [close.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [close.widthAnchor constraintEqualToConstant:88],
-        [close.heightAnchor constraintEqualToConstant:48],
+        [close.heightAnchor constraintEqualToConstant:46],
 
         [export.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
         [export.leadingAnchor constraintEqualToAnchor:close.trailingAnchor constant:10],
         [export.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
-        [export.heightAnchor constraintEqualToConstant:48],
+        [export.heightAnchor constraintEqualToConstant:46],
 
-        [tv.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:10],
-        [tv.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12],
-        [tv.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
+        [tv.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
+        [tv.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [tv.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
         [tv.bottomAnchor constraintEqualToAnchor:export.topAnchor constant:-10],
     ]];
 }
 
-/// 把日志写成 txt 放进「文件」App 可见的位置
-///
-/// 日志太长，截图要拍好几屏。导成一个文件后，
-/// 可以直接在「文件」App 里打开、复制，或者分享给我。
 - (void)exportFile {
     NSString *text = self.text ?: @"";
-
-    // 先写沙盒，保证一定成功
     NSString *docDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
                                                            NSUserDomainMask, YES).firstObject;
-    NSString *fileName = [NSString stringWithFormat:@"lsprobe-%@.txt",
-                          [[NSDate date] description]];
-
-    // 文件名里不能有冒号空格，简单处理
+    NSString *fileName = [NSString stringWithFormat:@"lsprobe-%@.txt", [[NSDate date] description]];
     fileName = [[fileName stringByReplacingOccurrencesOfString:@":" withString:@"-"]
                 stringByReplacingOccurrencesOfString:@" " withString:@"_"];
+    NSString *path = [docDir stringByAppendingPathComponent:fileName];
+    [text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
-    NSString *sandboxPath = [docDir stringByAppendingPathComponent:fileName];
-    NSError *err = nil;
-    BOOL ok = [text writeToFile:sandboxPath
-                     atomically:YES
-                       encoding:NSUTF8StringEncoding
-                          error:&err];
-
-    if (!ok) {
-        NSLog(@"[LSProbe] 写沙盒失败: %@", err);
-    }
-
-    // 再弹系统分享面板，可以存到「文件」或直接发出去
-    NSURL *url = [NSURL fileURLWithPath:sandboxPath];
+    NSURL *url = [NSURL fileURLWithPath:path];
     UIActivityViewController *av =
-        [[UIActivityViewController alloc] initWithActivityItems:@[url]
-                                          applicationActivities:nil];
-
-    // iPad 上必须给 popover 锚点，否则崩溃
+        [[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
     if (av.popoverPresentationController) {
         av.popoverPresentationController.sourceView = self.view;
         av.popoverPresentationController.sourceRect =
             CGRectMake(self.view.bounds.size.width / 2, self.view.bounds.size.height - 60, 1, 1);
     }
-
     [self presentViewController:av animated:YES completion:nil];
 }
 
@@ -228,139 +213,117 @@ static UIWindow *LSProbeWindow(void) {
     return UIApplication.sharedApplication.keyWindow;
 }
 
-static UIViewController *LSProbeTop(void) {
-    UIViewController *vc = LSProbeWindow().rootViewController;
-    while (vc.presentedViewController) vc = vc.presentedViewController;
-    if ([vc isKindOfClass:[UINavigationController class]]) {
-        vc = ((UINavigationController *)vc).visibleViewController;
-    } else if ([vc isKindOfClass:[UITabBarController class]]) {
-        vc = ((UITabBarController *)vc).selectedViewController;
-    }
-    return vc;
-}
-
 __attribute__((constructor))
 static void LSProbeInit(void) {
-    LSProbeAppend(@"===== 探针已加载 =====");
+    LSProbeAppend(@"===== 探针 v2 已加载（运行时对象检查） =====");
 
-    NSBundle *b = [NSBundle mainBundle];
-    LSProbeAppend(@"bundle: %@", [b bundleIdentifier]);
-    LSProbeAppend(@"version: %@ (%@)",
-                  [b objectForInfoDictionaryKey:@"CFBundleShortVersionString"],
-                  [b objectForInfoDictionaryKey:@"CFBundleVersion"]);
-    LSProbeAppend(@"device: %@", UIDevice.currentDevice.systemVersion);
+    // 等界面完全起来
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
 
-    Class sim = NSClassFromString(@"CLSimulationManager");
-    LSProbeAppend(@"");
-    LSProbeAppend(@"CLSimulationManager: %@", sim ? @"找到 ✅" : @"没找到 ❌");
-
-    if (sim) {
-        unsigned int n = 0;
-        Method *list = class_copyMethodList(object_getClass(sim), &n);
-        LSProbeAppend(@"--- 类方法 (%u) ---", n);
-        for (unsigned int i = 0; i < n; i++) {
-            LSProbeAppend(@"  + %s", sel_getName(method_getName(list[i])));
-        }
-        free(list);
-
-        unsigned int m = 0;
-        Method *ilist = class_copyMethodList(sim, &m);
-        LSProbeAppend(@"--- 实例方法 (%u) ---", m);
-        for (unsigned int i = 0; i < m; i++) {
-            LSProbeAppend(@"  - %s", sel_getName(method_getName(ilist[i])));
-        }
-        free(ilist);
-
-        // 探测拿单例的方法
+        // ---------- 1. 找关键类 ----------
+        NSArray *classNames = @[@"MMMainViewController", @"MMMapMenuView", @"MMMapView",
+                                @"GPSManager", @"LSUserDefaultsManager", @"HomeVC"];
         LSProbeAppend(@"");
-        LSProbeAppend(@"--- 单例探测 ---");
-        for (NSString *selName in @[@"defaultManager", @"sharedManager", @"sharedInstance"]) {
-            SEL s = NSSelectorFromString(selName);
-            BOOL has = [sim respondsToSelector:s];
-            LSProbeAppend(@"  %@: %@", selName, has ? @"有" : @"无");
+        LSProbeAppend(@"========== 1. 类是否存在 ==========");
+        for (NSString *n in classNames) {
+            Class c = NSClassFromString(n);
+            LSProbeAppend(@"  %@: %@", n, c ? @"有" : @"无");
         }
-    }
 
-    // 重点：找出原 App 把「位置列表」存在哪
-    //
-    // 从二进制里看到过这些名字：dataArray / totalDatas / daohangDatas
-    // / LSUserDefaultsManager / RemarkVC。
-    // 所以先扫 UserDefaults，再扫沙盒文件。
-    LSProbeAppend(@"");
-    LSProbeAppend(@"========== 位置数据探测 ==========");
+        // ---------- 2. dump 关键类的成员变量 ----------
+        LSProbeAppend(@"");
+        LSProbeAppend(@"========== 2. 关键类的成员变量 ==========");
+        for (NSString *n in @[@"MMMapMenuView", @"MMMainViewController",
+                              @"GPSManager", @"LSUserDefaultsManager"]) {
+            Class c = NSClassFromString(n);
+            if (c) {
+                LSProbeAppend(@"");
+                LSDumpIvars(c);
+            }
+        }
 
-    NSDictionary *ud = [[NSUserDefaults standardUserDefaults] dictionaryRepresentation];
-    NSArray *keys = [[ud allKeys] sortedArrayUsingSelector:@selector(compare:)];
+        // ---------- 3. 找视图层级里的实例 ----------
+        LSProbeAppend(@"");
+        LSProbeAppend(@"========== 3. 视图层级 ==========");
+        UIWindow *win = LSProbeWindow();
+        NSMutableArray *views = [NSMutableArray array];
+        LSFindViews(win, views);
+        LSProbeAppend(@"视图总数: %lu", (unsigned long)views.count);
 
-    LSProbeAppend(@"--- UserDefaults 全部键 (%lu) ---", (unsigned long)keys.count);
-    for (NSString *k in keys) {
-        id v = ud[k];
-        NSString *desc = LSProbeDescribe(v, 0);
-        LSProbeAppend(@"  [%@] %@", k, desc);
-    }
+        for (UIView *v in views) {
+            NSString *cn = NSStringFromClass([v class]);
+            // 只打印非系统类
+            if ([cn hasPrefix:@"UI"] || [cn hasPrefix:@"_UI"] ||
+                [cn hasPrefix:@"MK"] || [cn hasPrefix:@"NS"]) continue;
+            LSProbeAppend(@"  %@", cn);
+        }
 
-    // 再扫沙盒里的 plist / json / sqlite
-    LSProbeAppend(@"");
-    LSProbeAppend(@"--- 沙盒文件 ---");
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-    NSString *docDir = dirs.firstObject;
-    NSString *container = [docDir stringByDeletingLastPathComponent];
+        // ---------- 4. dump 关键视图实例的值 ----------
+        LSProbeAppend(@"");
+        LSProbeAppend(@"========== 4. 关键实例的值 ==========");
+        for (UIView *v in views) {
+            NSString *cn = NSStringFromClass([v class]);
+            if ([cn isEqualToString:@"MMMapMenuView"] ||
+                [cn isEqualToString:@"MMMainView"] ||
+                [cn isEqualToString:@"MMMapView"]) {
+                LSDumpObject(v, [NSString stringWithFormat:@"视图 %@", cn]);
+            }
+        }
 
-    for (NSString *sub in @[@"Documents", @"Library/Preferences", @"Library/Application Support", @"Library/Caches"]) {
-        NSString *p = [container stringByAppendingPathComponent:sub];
-        BOOL isDir = NO;
-        if (![fm fileExistsAtPath:p isDirectory:&isDir] || !isDir) continue;
-
-        NSArray *items = [fm contentsOfDirectoryAtPath:p error:nil];
-        if (items.count == 0) continue;
-
-        LSProbeAppend(@"%@/", sub);
-        for (NSString *name in items) {
-            NSString *full = [p stringByAppendingPathComponent:name];
-            BOOL d = NO;
-            [fm fileExistsAtPath:full isDirectory:&d];
-            if (d) continue;
-            unsigned long long sz = [[fm attributesOfItemAtPath:full error:nil] fileSize];
-            LSProbeAppend(@"   %@  (%llu B)", name, sz);
-
-            // .plist 直接读出来展示
-            if ([name hasSuffix:@".plist"] || [name hasSuffix:@".json"]) {
-                NSData *data = [NSData dataWithContentsOfFile:full];
-                if (data.length > 0 && data.length < 200000) {
-                    id obj = [NSPropertyListSerialization propertyListWithData:data
-                                                                      options:NSPropertyListImmutable
-                                                                       format:NULL
-                                                                        error:nil];
-                    if (!obj) {
-                        obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-                    }
-                    if (obj) {
-                        LSProbeAppend(@"      -> %@", LSProbeDescribe(obj, 0));
-                    }
+        // ---------- 5. 找 GPSManager 的实例 ----------
+        LSProbeAppend(@"");
+        LSProbeAppend(@"========== 5. GPSManager 单例探测 ==========");
+        Class gps = NSClassFromString(@"GPSManager");
+        if (gps) {
+            for (NSString *selName in @[@"defaultManager", @"sharedManager",
+                                        @"sharedInstance", @"shared"]) {
+                SEL s = NSSelectorFromString(selName);
+                BOOL has = [gps respondsToSelector:s];
+                LSProbeAppend(@"  + %@: %@", selName, has ? @"有" : @"无");
+                if (has) {
+                    id inst = ((id(*)(id, SEL))objc_msgSend)(gps, s);
+                    LSProbeAppend(@"      -> %@", inst ? NSStringFromClass([inst class]) : @"nil");
+                    if (inst) LSDumpObject(inst, @"GPSManager 实例");
                 }
             }
         }
-    }
 
-    LSProbeAppend(@"");
-    LSProbeAppend(@"===== 探针结束，App 可正常使用 =====");
+        // ---------- 6. 当前 UserDefaults 里的关键值 ----------
+        LSProbeAppend(@"");
+        LSProbeAppend(@"========== 6. 当前 UserDefaults 状态 ==========");
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        LSProbeAppend(@"  USERDEFAULT_APP_LS_STATE_ISON = %@",
+                      [ud objectForKey:@"USERDEFAULT_APP_LS_STATE_ISON"]);
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        NSString *text = [gLog copy];
-        LSProbeFlush(text);
-
-        UIViewController *top = LSProbeTop();
-        if (!top) {
-            NSLog(@"[LSProbe] 找不到 ViewController，只能看沙盒里的 lsprobe.log");
-            return;
+        id datas = [ud objectForKey:@"datas"];
+        if ([datas isKindOfClass:[NSArray class]]) {
+            LSProbeAppend(@"  datas 条数: %lu", (unsigned long)[(NSArray *)datas count]);
+            NSInteger faking1 = 0;
+            for (id item in datas) {
+                if ([item isKindOfClass:[NSDictionary class]]) {
+                    if ([[item objectForKey:@"faking"] isEqual:@"1"]) faking1++;
+                }
+            }
+            LSProbeAppend(@"  其中 faking=1 的: %ld 条", (long)faking1);
         }
+
+        LSProbeAppend(@"");
+        LSProbeAppend(@"===== 探针 v2 结束 =====");
+
+        NSString *text = [gLog copy];
+        NSString *docDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                               NSUserDomainMask, YES).firstObject;
+        [text writeToFile:[docDir stringByAppendingPathComponent:@"lsprobe.log"]
+               atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+        UIWindow *w = LSProbeWindow();
+        UIViewController *top = w.rootViewController;
+        while (top.presentedViewController) top = top.presentedViewController;
 
         LSProbePanel *p = [LSProbePanel new];
         p.text = text;
         p.modalPresentationStyle = UIModalPresentationFullScreen;
         [top presentViewController:p animated:YES completion:nil];
-        NSLog(@"[LSProbe] 面板已弹出");
     });
 }
