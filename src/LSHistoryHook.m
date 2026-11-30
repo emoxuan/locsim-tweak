@@ -158,7 +158,9 @@
     if (ip.row >= (NSInteger)self.places.count) return;
 
     LSPlace *p = self.places[ip.row];
-    BOOL ok = [[LSLocationDriver shared] applyLatitude:p.latitude longitude:p.longitude];
+    BOOL ok = [[LSLocationDriver shared] applyLatitude:p.latitude
+                                                     longitude:p.longitude
+                                                        remark:p.name];
 
     if (ok) {
         NSString *msg = [NSString stringWithFormat:@"已切到 %@", p.name];

@@ -85,35 +85,71 @@
 /// 把指定坐标那条的 faking 置 "1"，其余置 "0"
 ///
 /// 原 App 的图标读的是每条的 faking 字段，
-/// 不是我以为的 USERDEFAULT_APP_LS_STATE_ISON。
-/// 传 NaN 表示全部清空。
+/// 把指定那条记录的 faking 置 "1"，其余置 "0"
+///
+/// 探针 v4 的两份快照给出了确凿对比：
+///   原功能操作后：faking=1 的条数 = 1
+///   插件操作后  ：faking=1 的条数 = 12    ← 我的 bug
+///
+/// 原因：那个坐标有 12 条重复记录（1 条有备注 + 11 条备注「无」），
+/// 我按坐标比对，把 12 条全置成了 1。
+/// 原 App 只标记其中一条。
+///
+/// 所以图标（或它的状态判断）很可能要求「恰好一条 faking=1」。
+///
+/// 修法：优先匹配「坐标相同且备注相同」的那条，
+/// 匹配不到才退回「坐标相同的第一条」。只标一条。
 - (void)markFakingLatitude:(double)latitude longitude:(double)longitude {
+    [self markFakingLatitude:latitude longitude:longitude remark:nil];
+}
+
+- (void)markFakingLatitude:(double)latitude
+                 longitude:(double)longitude
+                    remark:(NSString *)remark {
     if (![_raw isKindOfClass:[NSArray class]]) return;
 
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     BOOL clearAll = isnan(latitude) || isnan(longitude);
 
-    NSMutableArray *updated = [NSMutableArray arrayWithCapacity:_raw.count];
-    NSUInteger marked = 0;
+    // 第一轮：找出要标记的那一条的下标
+    //
+    // 优先级：备注也匹配 > 只坐标匹配的第一条
+    NSInteger targetExact = -1;
+    NSInteger targetCoord = -1;
 
-    for (id item in _raw) {
+    if (!clearAll) {
+        for (NSUInteger i = 0; i < _raw.count; i++) {
+            id item = _raw[i];
+            if (![item isKindOfClass:[NSDictionary class]]) continue;
+
+            double la = [item[@"la"] doubleValue];
+            double lo = [item[@"lo"] doubleValue];
+            if (fabs(la - latitude) > 1e-6 || fabs(lo - longitude) > 1e-6) continue;
+
+            if (targetCoord < 0) targetCoord = (NSInteger)i;
+
+            if (remark.length > 0) {
+                NSString *rm = item[@"remark"];
+                if ([rm isKindOfClass:[NSString class]] && [rm isEqualToString:remark]) {
+                    targetExact = (NSInteger)i;
+                    break;
+                }
+            }
+        }
+    }
+
+    NSInteger target = (targetExact >= 0) ? targetExact : targetCoord;
+
+    // 第二轮：按目标下标写 faking
+    NSMutableArray *updated = [NSMutableArray arrayWithCapacity:_raw.count];
+    for (NSUInteger i = 0; i < _raw.count; i++) {
+        id item = _raw[i];
         if (![item isKindOfClass:[NSDictionary class]]) {
             [updated addObject:item];
             continue;
         }
         NSMutableDictionary *d = [item mutableCopy];
-
-        BOOL hit = NO;
-        if (!clearAll) {
-            double la = [d[@"la"] doubleValue];
-            double lo = [d[@"lo"] doubleValue];
-            if (fabs(la - latitude) < 1e-6 && fabs(lo - longitude) < 1e-6) {
-                hit = YES;
-            }
-        }
-
-        d[@"faking"] = hit ? @"1" : @"0";
-        if (hit) marked++;
+        d[@"faking"] = ((NSInteger)i == target && !clearAll) ? @"1" : @"0";
         [updated addObject:d];
     }
 
@@ -121,8 +157,14 @@
     [ud synchronize];
 
     _raw = updated;
-    LSLOG(@"已把 %lu 条标记为 faking=1（共 %lu 条）",
-          (unsigned long)marked, (unsigned long)updated.count);
+
+    if (clearAll || target < 0) {
+        LSLOG(@"faking 已全部清空");
+    } else {
+        NSString *rm = updated[target][@"remark"] ?: @"(无)";
+        LSLOG(@"只把第 %ld 条（备注：%@）标为 faking=1，其余 %lu 条均为 0",
+              (long)target, rm, (unsigned long)(updated.count - 1));
+    }
 }
 
 @end
@@ -236,6 +278,12 @@
 }
 
 - (BOOL)applyLatitude:(double)latitude longitude:(double)longitude {
+    return [self applyLatitude:latitude longitude:longitude remark:nil];
+}
+
+- (BOOL)applyLatitude:(double)latitude
+            longitude:(double)longitude
+               remark:(NSString *)remark {
     double la = latitude;
     double lo = longitude;
     if (_swapCoordinates) {
@@ -264,7 +312,7 @@
 
             // 关键：把 datas 里对应那条的 faking 置 1
             // 左上角图标读的是这个字段，不是我以为的总开关键
-            [[LSAppPlaces shared] markFakingLatitude:la longitude:lo];
+            [[LSAppPlaces shared] markFakingLatitude:la longitude:lo remark:remark];
 
             // 再同步总开关，双保险
             [self syncAppStateFlag:YES];
@@ -318,7 +366,7 @@
                     @"CLSimulationManager append+start (%.6f, %.6f)", la, lo];
     LSLOG(@"%@", _lastAttempt);
 
-    [[LSAppPlaces shared] markFakingLatitude:la longitude:lo];
+    [[LSAppPlaces shared] markFakingLatitude:la longitude:lo remark:remark];
     [self syncAppStateFlag:YES];
     _isSimulating = YES;
     return YES;
@@ -365,7 +413,7 @@
         }
     }
     _isSimulating = NO;
-    [[LSAppPlaces shared] markFakingLatitude:NAN longitude:NAN];
+    [[LSAppPlaces shared] markFakingLatitude:NAN longitude:NAN remark:nil];
     [self syncAppStateFlag:NO];
 }
 

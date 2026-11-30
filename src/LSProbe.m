@@ -420,7 +420,8 @@ static void LSCapture(NSString *note) {
                                                   style:UIAlertActionStyleDefault
                                                 handler:^(UIAlertAction *a) {
             BOOL ok = [[LSLocationDriver shared] applyLatitude:p.latitude
-                                                     longitude:p.longitude];
+                                                     longitude:p.longitude
+                                                        remark:p.name];
             NSString *msg = ok ? [NSString stringWithFormat:@"已切到 %@", p.name]
                                : @"切换失败";
             UIAlertController *t =

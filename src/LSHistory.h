@@ -61,14 +61,21 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)reload;
 
-/// 把指定坐标的记录标成「正在模拟」
+/// 把指定那条记录的 faking 标成「正在模拟」
 ///
-/// 原 App 的 datas 里每条都有 faking 字段：
-///   faking = "1" 表示这条正在生效，其余都是 "0"。
-/// 左上角那个图标读的就是它 —— 不是我以为的那个总开关键。
+/// 探针 v4 两份快照对比：
+///   原功能操作后 faking=1 的条数 = 1
+///   插件操作后   faking=1 的条数 = 12（我当时按坐标准确匹配的 bug）
+/// 那个坐标有 12 条重复记录，原 App 只标其中一条。
 ///
-/// 传入 nil 表示全部置 "0"（停止模拟）。
+/// 所以这里优先按「坐标 + 备注」匹配，匹配不到才按坐标取第一条。
+/// 只标一条。
 - (void)markFakingLatitude:(double)latitude longitude:(double)longitude;
+
+/// 同上，但额外用备注精确匹配
+- (void)markFakingLatitude:(double)latitude
+                 longitude:(double)longitude
+                    remark:(NSString *)remark;
 
 @end
 
@@ -97,6 +104,14 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) BOOL swapCoordinates;
 
 - (BOOL)applyLatitude:(double)latitude longitude:(double)longitude;
+
+/// 同上，但带上备注名 —— 用于在 datas 里精确匹配那一条
+///
+/// 同一个坐标在原 App 里可能有多条重复记录（备注「无」的那些），
+/// 只按坐标匹配会把它们全标成 faking=1，原 App 只标一条。
+- (BOOL)applyLatitude:(double)latitude
+            longitude:(double)longitude
+               remark:(NSString *)remark;
 - (void)stop;
 
 /// 是否正在模拟（自己维护，供界面显示）
