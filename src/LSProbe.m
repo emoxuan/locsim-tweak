@@ -111,17 +111,9 @@ static void LSProbeFlush(NSString *text) {
     tv.backgroundColor = [UIColor secondarySystemBackgroundColor];
     tv.translatesAutoresizingMaskIntoConstraints = NO;
     tv.textContainerInset = UIEdgeInsetsMake(12, 10, 12, 10);
+    // 从顶部开始显示，别自动滚到中间
+    tv.contentOffset = CGPointZero;
     [self.view addSubview:tv];
-
-    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
-    [close setTitle:@"关闭（探针正常，可以换正式版了）" forState:UIControlStateNormal];
-    close.titleLabel.font = [UIFont boldSystemFontOfSize:15];
-    close.backgroundColor = [UIColor systemBlueColor];
-    [close setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    close.layer.cornerRadius = 10;
-    close.translatesAutoresizingMaskIntoConstraints = NO;
-    [close addTarget:self action:@selector(dismissSelf) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:close];
 
     UILabel *title = [UILabel new];
     title.text = @"LSProbe 探针结果";
@@ -129,6 +121,27 @@ static void LSProbeFlush(NSString *text) {
     title.textAlignment = NSTextAlignmentCenter;
     title.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:title];
+
+    // 两个按钮：导出（存成文件）+ 关闭
+    UIButton *export = [UIButton buttonWithType:UIButtonTypeSystem];
+    [export setTitle:@"导出文件" forState:UIControlStateNormal];
+    export.titleLabel.font = [UIFont boldSystemFontOfSize:16];
+    export.backgroundColor = [UIColor systemGreenColor];
+    [export setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    export.layer.cornerRadius = 10;
+    export.translatesAutoresizingMaskIntoConstraints = NO;
+    [export addTarget:self action:@selector(exportFile) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:export];
+
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+    [close setTitle:@"关闭" forState:UIControlStateNormal];
+    close.titleLabel.font = [UIFont systemFontOfSize:15];
+    close.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    [close setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
+    close.layer.cornerRadius = 10;
+    close.translatesAutoresizingMaskIntoConstraints = NO;
+    [close addTarget:self action:@selector(dismissSelf) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:close];
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
@@ -138,14 +151,63 @@ static void LSProbeFlush(NSString *text) {
 
         [close.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
         [close.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
-        [close.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
+        [close.widthAnchor constraintEqualToConstant:88],
         [close.heightAnchor constraintEqualToConstant:48],
+
+        [export.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-12],
+        [export.leadingAnchor constraintEqualToAnchor:close.trailingAnchor constant:10],
+        [export.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
+        [export.heightAnchor constraintEqualToConstant:48],
 
         [tv.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:10],
         [tv.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12],
         [tv.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-12],
-        [tv.bottomAnchor constraintEqualToAnchor:close.topAnchor constant:-10],
+        [tv.bottomAnchor constraintEqualToAnchor:export.topAnchor constant:-10],
     ]];
+}
+
+/// 把日志写成 txt 放进「文件」App 可见的位置
+///
+/// 日志太长，截图要拍好几屏。导成一个文件后，
+/// 可以直接在「文件」App 里打开、复制，或者分享给我。
+- (void)exportFile {
+    NSString *text = self.text ?: @"";
+
+    // 先写沙盒，保证一定成功
+    NSString *docDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                           NSUserDomainMask, YES).firstObject;
+    NSString *fileName = [NSString stringWithFormat:@"lsprobe-%@.txt",
+                          [[NSDate date] description]];
+
+    // 文件名里不能有冒号空格，简单处理
+    fileName = [[fileName stringByReplacingOccurrencesOfString:@":" withString:@"-"]
+                stringByReplacingOccurrencesOfString:@" " withString:@"_"];
+
+    NSString *sandboxPath = [docDir stringByAppendingPathComponent:fileName];
+    NSError *err = nil;
+    BOOL ok = [text writeToFile:sandboxPath
+                     atomically:YES
+                       encoding:NSUTF8StringEncoding
+                          error:&err];
+
+    if (!ok) {
+        NSLog(@"[LSProbe] 写沙盒失败: %@", err);
+    }
+
+    // 再弹系统分享面板，可以存到「文件」或直接发出去
+    NSURL *url = [NSURL fileURLWithPath:sandboxPath];
+    UIActivityViewController *av =
+        [[UIActivityViewController alloc] initWithActivityItems:@[url]
+                                          applicationActivities:nil];
+
+    // iPad 上必须给 popover 锚点，否则崩溃
+    if (av.popoverPresentationController) {
+        av.popoverPresentationController.sourceView = self.view;
+        av.popoverPresentationController.sourceRect =
+            CGRectMake(self.view.bounds.size.width / 2, self.view.bounds.size.height - 60, 1, 1);
+    }
+
+    [self presentViewController:av animated:YES completion:nil];
 }
 
 - (void)dismissSelf {
