@@ -64,13 +64,65 @@
     self.title = @"常用位置";
     self.tableView.rowHeight = 62;
 
-    // 诊断入口留着，出问题时能看真实方法签名
+    // 诊断入口：定位接口 + 崩溃日志
     UIBarButtonItem *diag =
         [[UIBarButtonItem alloc] initWithTitle:@"诊断"
                                          style:UIBarButtonItemStylePlain
                                         target:self
-                                        action:@selector(showDiagnostics)];
+                                        action:@selector(showDiagnosticsMenu)];
     self.navigationItem.rightBarButtonItem = diag;
+}
+
+/// 诊断菜单：分开两个入口
+///
+/// 直接把两块内容塞进一个页面会很乱，
+/// 而且诊断接口那次崩过，单独一个入口更好定位问题。
+- (void)showDiagnosticsMenu {
+    UIAlertController *sheet =
+        [UIAlertController alertControllerWithTitle:@"诊断"
+                                            message:nil
+                                     preferredStyle:UIAlertControllerStyleActionSheet];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"崩溃日志"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        [self showCrashLogs];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"定位接口"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        [self showDiagnostics];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+
+    if (sheet.popoverPresentationController) {
+        sheet.popoverPresentationController.barButtonItem = self.navigationItem.rightBarButtonItem;
+    }
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+/// 崩溃日志列表（来自 LSCrashLog.m）
+- (void)showCrashLogs {
+    Class crashVC = NSClassFromString(@"LSCrashListVC");
+    if (!crashVC) {
+        [LSHistoryEntry toastInKeyWindow:@"崩溃日志模块未加载"];
+        return;
+    }
+
+    UIViewController *vc = [[crashVC alloc] init];
+    UINavigationController *nav =
+        [[UINavigationController alloc] initWithRootViewController:vc];
+    vc.navigationItem.leftBarButtonItem =
+        [[UIBarButtonItem alloc] initWithTitle:@"关闭"
+                                         style:UIBarButtonItemStyleDone
+                                        target:self
+                                        action:@selector(dismissDiagnostics)];
+
+    [self presentViewController:nav animated:YES completion:nil];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
