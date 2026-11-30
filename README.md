@@ -34,6 +34,9 @@
 
 **先装探针版**，确认 App 能正常启动，再换正式版。出问题好定位。
 
+> **不需要连电脑看日志。** 探针版启动 2 秒后会在手机上直接弹出一个全屏文本面板，
+> 把探测结果全列出来，截图就行。内容同时写一份到 App 沙盒的 Documents/lsprobe.log。
+
 ---
 
 ## 三、怎么用
@@ -47,16 +50,28 @@ TrollFools → 选「虚拟定位」→ 注入 `LSProbe-arm64.dylib` → 打开 
 然后看日志（TrollFools 里有，或者连 Console.app 过滤 `[LSProbe]`）：
 
 ```
-[LSProbe] ===== 探针已加载 =====
-[LSProbe] bundle: com.mika.LocationSimulation
-[LSProbe] version: 1.3.7
-[LSProbe] CLSimulationManager: 找到
-[LSProbe] 类方法数: N
-[LSProbe]    + startLocationSimulation:longitude:
-...
+===== 探针已加载 =====
+bundle: com.mika.LocationSimulation
+version: 1.3.7 (3)
+device: 16.5.1
+
+CLSimulationManager: 找到 ✅
+--- 类方法 (N) ---
+  + defaultManager
+  + ...
+--- 实例方法 (M) ---
+  - startLocationSimulation:longitude:
+  - stopLocationSimulation
+  ...
+===== 探针结束，App 可正常使用 =====
 ```
 
 **这一步会顺便告诉我这个类的真实方法列表**，比我静态分析更准。
+
+看到「探针结束」这几个字，说明注入完全正常，可以换正式版了。
+
+如果面板没弹出来，App 沙盒里还有一份 Documents/lsprobe.log，用 Filza 打开：
+/var/mobile/Containers/Data/Application/<UUID>/Documents/lsprobe.log
 
 ### 2. 换成正式版
 
