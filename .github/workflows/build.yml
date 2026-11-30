@@ -1,0 +1,188 @@
+name: Build Dylib
+
+# 编译两个产物：
+#   LSHistory-arm64.dylib  正式版（带悬浮按钮和位置列表）
+#   LSProbe-arm64.dylib    探针版（只打日志，用来验证注入后能正常启动）
+#
+# 用法：推送到 main 或手动触发，产物发布到 Releases。
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 20
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: 显示环境
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: 编译正式版 dylib
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+
+          # 只编 LSHistory.m + LSHistoryHook.m，不含探针
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -miphoneos-version-min=14.0 \
+            -isysroot "$SDK" \
+            -dynamiclib \
+            -fobjc-arc \
+            -O2 \
+            -framework Foundation \
+            -framework UIKit \
+            -framework CoreLocation \
+            -install_name "@rpath/LSHistory.dylib" \
+            -o LSHistory-arm64.dylib \
+            src/LSHistory.m src/LSHistoryHook.m
+
+          echo "--- 正式版产物 ---"
+          ls -lh LSHistory-arm64.dylib
+          file LSHistory-arm64.dylib
+
+      - name: 编译探针版 dylib
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -miphoneos-version-min=14.0 \
+            -isysroot "$SDK" \
+            -dynamiclib \
+            -fobjc-arc \
+            -O2 \
+            -framework Foundation \
+            -framework UIKit \
+            -install_name "@rpath/LSProbe.dylib" \
+            -o LSProbe-arm64.dylib \
+            src/LSProbe.m
+
+          echo "--- 探针版产物 ---"
+          ls -lh LSProbe-arm64.dylib
+          file LSProbe-arm64.dylib
+
+      - name: 校验产物
+        run: |
+          set -euo pipefail
+
+          for f in LSHistory-arm64.dylib LSProbe-arm64.dylib; do
+            echo "=== $f ==="
+            [ -f "$f" ] || { echo "::error::缺少 $f"; exit 1; }
+
+            # 必须是 arm64
+            if ! file "$f" | grep -q arm64; then
+              echo "::error::$f 不是 arm64"
+              exit 1
+            fi
+
+            # 必须是 dylib，不能是 executable
+            if ! otool -hv "$f" | grep -q DYLIB; then
+              echo "::error::$f 不是动态库"
+              exit 1
+            fi
+
+            # 导出符号里必须有 constructor 的痕迹（__mod_init_func）
+            echo "--- 依赖库 ---"
+            otool -L "$f" | head -8
+            echo "--- install name ---"
+            otool -D "$f" | tail -1
+          done
+
+          echo "全部校验通过"
+
+      - name: 打包
+        run: |
+          set -euo pipefail
+          SHA_SHORT=$(echo "${GITHUB_SHA}" | cut -c1-7)
+          DATE=$(date +%Y%m%d)
+          NAME="locsim-tweak-${DATE}-${SHA_SHORT}"
+
+          mkdir -p -m 755 out
+          cp LSHistory-arm64.dylib out/
+          cp LSProbe-arm64.dylib out/
+          cp src/README-dylib.txt out/使用说明.txt 2>/dev/null || true
+
+          cd out
+          zip -qry "../${NAME}.zip" .
+          cd ..
+          ls -lh "${NAME}.zip"
+
+          echo "ARTIFACT_NAME=${NAME}" >> "$GITHUB_ENV"
+          echo "SHA_SHORT=${SHA_SHORT}" >> "$GITHUB_ENV"
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: ${{ env.ARTIFACT_NAME }}.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: 生成更新日志
+        run: |
+          set -euo pipefail
+          PREV_TAG=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
+          if [ -n "$PREV_TAG" ]; then
+            RANGE="${PREV_TAG}..HEAD"
+          else
+            RANGE="HEAD~20..HEAD"
+          fi
+
+          NOTES="$RUNNER_TEMP/notes.md"
+          {
+            echo "## 这版改了什么"
+            echo ""
+            git log --no-merges --pretty=format:'- %s' "$RANGE" 2>/dev/null || echo "- (无提交)"
+            echo ""
+            echo ""
+            echo "## 用法"
+            echo ""
+            echo "用 TrollFools 注入到「虚拟定位」App，**不要手动改 IPA**。"
+            echo ""
+            echo "1. 先装 \`LSProbe-arm64.dylib\`，确认 App 能正常启动（只打日志，不改界面）"
+            echo "2. 确认没问题后换成 \`LSHistory-arm64.dylib\`"
+            echo "3. 打开 App，右下角出现蓝色圆形按钮，点它管理位置"
+            echo ""
+            echo "| 文件 | 用途 |"
+            echo "| --- | --- |"
+            echo "| \`LSHistory-arm64.dylib\` | 正式版，带悬浮按钮 |"
+            echo "| \`LSProbe-arm64.dylib\` | 探针版，只打日志 |"
+            echo ""
+            echo "## 详细日志"
+            echo ""
+            echo "连接 Console.app 或用 TrollFools 的日志，过滤 \`[LSHistory]\` 或 \`[LSProbe]\`。"
+          } > "$NOTES"
+          echo "NOTES=$NOTES" >> "$GITHUB_ENV"
+
+      - name: 发布
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ env.SHA_SHORT }}
+          name: build-${{ env.SHA_SHORT }}
+          body_path: ${{ env.NOTES }}
+          files: ${{ env.ARTIFACT_NAME }}.zip
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

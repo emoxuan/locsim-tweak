@@ -1,0 +1,4 @@
+*.dylib
+*.o
+.DS_Store
+Thumbs.db
