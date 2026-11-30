@@ -221,7 +221,7 @@
     // 是多余的。只留分享这一个。
     NSURL *url = [NSURL fileURLWithPath:e.path];
     UIBarButtonItem *share = [[UIBarButtonItem alloc]
-        initWithBarButtonSystemItem:UIBarButtonItemAction
+        initWithBarButtonSystemItem:UIBarButtonSystemItemAction
                              target:self
                              action:@selector(shareURL:)];
     objc_setAssociatedObject(share, @selector(shareURL:), url, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
