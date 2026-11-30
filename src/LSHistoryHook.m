@@ -66,27 +66,90 @@
                                                       action:@selector(saveCurrent)];
 }
 
-/// 「保存当前位置」
+/// 「保存位置」
 ///
-/// 拿不到当前坐标时，让用户手填
+/// 手填经纬度对普通用户不友好——大部分人不知道自己的坐标。
+/// 改成先在地图上选点，选完再让用户起名字。
 - (void)saveCurrent {
+    LSMapPickerController *picker = [LSMapPickerController new];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:picker];
+
+    picker.navigationItem.leftBarButtonItem =
+        [[UIBarButtonItem alloc] initWithTitle:@"取消"
+                                         style:UIBarButtonItemStylePlain
+                                        target:self
+                                        action:@selector(dismissPicker)];
+
+    __weak typeof(self) weakSelf = self;
+    __weak typeof(nav) weakNav = nav;
+
+    picker.onPick = ^(double lat, double lng) {
+        // 地图选完自动收起地图，改问名字
+        [weakNav dismissViewControllerAnimated:YES completion:^{
+            __strong typeof(weakSelf) self = weakSelf;
+            [self askNameForLatitude:lat longitude:lng];
+        }];
+    };
+
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)dismissPicker {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+/// 坐标拿到了，只剩起名字
+///
+/// 先反查地址，把「城市+街道」作为默认名字填进去，
+/// 用户不改也能看懂这是哪儿。
+- (void)askNameForLatitude:(double)lat longitude:(double)lng {
+    NSString *fallback = [NSString stringWithFormat:@"位置 %lu",
+                          (unsigned long)[[LSPlaceStore shared] allPlaces].count + 1];
+
+    CLLocation *loc = [[CLLocation alloc] initWithLatitude:lat longitude:lng];
+    CLGeocoder *geo = [CLGeocoder new];
+
+    [geo reverseGeocodeLocation:loc completionHandler:^(NSArray<CLPlacemark *> *marks, NSError *err) {
+        NSString *suggested = fallback;
+
+        CLPlacemark *pm = marks.firstObject;
+        if (pm) {
+            NSMutableArray<NSString *> *parts = [NSMutableArray array];
+            // 优先用中文地名
+            NSString *area = pm.locality ?: pm.subAdministrativeArea ?: pm.administrativeArea;
+            if (area.length) [parts addObject:area];
+            if (pm.subLocality.length) [parts addObject:pm.subLocality];
+            if (pm.name.length && ![parts containsObject:pm.name]) {
+                // name 往往是「街道门牌」，太长就截断
+                NSString *n = pm.name;
+                if (n.length > 18) n = [n substringToIndex:18];
+                [parts addObject:n];
+            }
+            if (parts.count) suggested = [parts componentsJoinedByString:@" "];
+        }
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self presentNameAlertWithSuggestion:suggested
+                                            fallback:fallback
+                                                  lat:lat
+                                                  lng:lng];
+        });
+    }];
+}
+
+- (void)presentNameAlertWithSuggestion:(NSString *)suggested
+                                  fallback:(NSString *)fallback
+                                        lat:(double)lat
+                                        lng:(double)lng {
     UIAlertController *alert =
-        [UIAlertController alertControllerWithTitle:@"保存位置"
-                                            message:@"填个名字和坐标，存下来以后一键切换"
+        [UIAlertController alertControllerWithTitle:@"给这个位置起个名字"
+                                            message:[NSString stringWithFormat:@"%.6f, %.6f", lat, lng]
                                      preferredStyle:UIAlertControllerStyleAlert];
 
     [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"名称，比如「公司」";
-        tf.text = [NSString stringWithFormat:@"位置 %lu",
-                   (unsigned long)[[LSPlaceStore shared] allPlaces].count + 1];
-    }];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"纬度，如 31.2304";
-        tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
-    }];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"经度，如 121.4737";
-        tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+        tf.placeholder = @"比如「公司」「家」";
+        tf.text = suggested.length ? suggested : fallback;
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
     }];
 
     [alert addAction:[UIAlertAction actionWithTitle:@"取消"
@@ -95,18 +158,8 @@
     [alert addAction:[UIAlertAction actionWithTitle:@"保存"
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *a) {
-        NSString *name = alert.textFields[0].text ?: @"未命名";
-        double lat = [alert.textFields[1].text doubleValue];
-        double lng = [alert.textFields[2].text doubleValue];
-
-        if (fabs(lat) < 1e-9 && fabs(lng) < 1e-9) {
-            LSLOG(@"坐标无效，忽略");
-            return;
-        }
-        if (fabs(lat) > 90.0 || fabs(lng) > 180.0) {
-            LSLOG(@"坐标超出范围，忽略");
-            return;
-        }
+        NSString *name = alert.textFields[0].text ?: fallback;
+        if (name.length == 0) name = fallback;
 
         [[LSPlaceStore shared] addPlace:[LSPlace placeWithName:name
                                                       latitude:lat
@@ -119,6 +172,14 @@
 
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s {
     return [[LSPlaceStore shared] allPlaces].count;
+}
+
+/// 空列表时给个引导，不然用户不知道怎么办
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if ([[LSPlaceStore shared] allPlaces].count == 0) {
+        return @"还没有保存的位置。点右上角 + 在地图上选一个位置存下来。";
+    }
+    return @"点某一行直接切换过去；左滑可以改名或删除。";
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
@@ -323,16 +384,17 @@ static void LSHistoryInit(void) {
                 action:@selector(showList)
       forControlEvents:UIControlEventTouchUpInside];
 
+        // 放左下角。原 App 右下角有「重置当前位置」按钮，
+        // 放右边会挡住它。
         CGFloat bottomInset = 90;
         if (@available(iOS 11.0, *)) {
             bottomInset = win.safeAreaInsets.bottom + 90;
         }
-        btn.center = CGPointMake(win.bounds.size.width - 44,
-                                 win.bounds.size.height - bottomInset);
-        btn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
+        btn.center = CGPointMake(44, win.bounds.size.height - bottomInset);
+        btn.autoresizingMask = UIViewAutoresizingFlexibleRightMargin |
                                UIViewAutoresizingFlexibleTopMargin;
 
         [win addSubview:btn];
-        LSLOG(@"悬浮按钮已挂到窗口");
+        LSLOG(@"悬浮按钮已挂到窗口（左下角）");
     });
 }

@@ -82,4 +82,15 @@ NS_ASSUME_NONNULL_BEGIN
 
 @end
 
+/// 地图选点
+///
+/// 手填经纬度对普通用户不友好——大部分人根本不知道自己的坐标。
+/// 这里提供一个地图界面，长按或点击地图放置大头针，直接取坐标。
+@interface LSMapPickerController : UIViewController
+
+/// 选完回调，取消时不调用
+@property (nonatomic, copy) void (^onPick)(double latitude, double longitude);
+
+@end
+
 NS_ASSUME_NONNULL_END
