@@ -50,6 +50,7 @@ jobs:
             -O2 \
             -framework Foundation \
             -framework UIKit \
+            -framework CoreGraphics \
             -framework CoreLocation \
             -install_name "@rpath/LSHistory.dylib" \
             -o LSHistory-arm64.dylib \
@@ -73,6 +74,7 @@ jobs:
             -O2 \
             -framework Foundation \
             -framework UIKit \
+            -framework CoreGraphics \
             -install_name "@rpath/LSProbe.dylib" \
             -o LSProbe-arm64.dylib \
             src/LSProbe.m
