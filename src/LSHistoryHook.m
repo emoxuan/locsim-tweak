@@ -60,10 +60,46 @@
     self.title = @"我的位置";
     self.tableView.rowHeight = 62;
 
-    self.navigationItem.rightBarButtonItem =
+    UIBarButtonItem *add =
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
                                                       target:self
                                                       action:@selector(saveCurrent)];
+
+    // 切换失败时，这里能看到 CLSimulationManager 的真实方法签名。
+    // 和 + 并排放右侧，左边留给「关闭」。
+    UIBarButtonItem *diag =
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCompose
+                                                      target:self
+                                                      action:@selector(showDiagnostics)];
+    self.navigationItem.rightBarButtonItems = @[diag, add];
+}
+
+- (void)showDiagnostics {
+    NSString *text = [[LSLocationDriver shared] diagnostics];
+    if (text.length == 0) text = @"没有可用的诊断信息";
+
+    UIViewController *vc = [UIViewController new];
+    vc.title = @"定位接口诊断";
+    vc.view.backgroundColor = [UIColor systemBackgroundColor];
+
+    UITextView *tv = [[UITextView alloc] initWithFrame:CGRectZero];
+    tv.text = text;
+    tv.editable = NO;
+    tv.selectable = YES;
+    tv.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
+    tv.translatesAutoresizingMaskIntoConstraints = NO;
+    tv.textContainerInset = UIEdgeInsetsMake(12, 10, 12, 10);
+    [vc.view addSubview:tv];
+
+    UILayoutGuide *safe = vc.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [tv.topAnchor constraintEqualToAnchor:safe.topAnchor],
+        [tv.leadingAnchor constraintEqualToAnchor:vc.view.leadingAnchor],
+        [tv.trailingAnchor constraintEqualToAnchor:vc.view.trailingAnchor],
+        [tv.bottomAnchor constraintEqualToAnchor:vc.view.bottomAnchor],
+    ]];
+
+    [self.navigationController pushViewController:vc animated:YES];
 }
 
 /// 「保存位置」
