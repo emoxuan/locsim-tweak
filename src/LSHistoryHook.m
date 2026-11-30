@@ -254,7 +254,7 @@
         [[UIBarButtonItem alloc] initWithTitle:@"关闭"
                                          style:UIBarButtonItemStyleDone
                                         target:self
-                                        action:@selector:dismissPresented];
+                                        action:@selector(dismissPresented)];
 
     [root presentViewController:nav animated:YES completion:nil];
 }

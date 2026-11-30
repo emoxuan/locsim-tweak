@@ -4,34 +4,7 @@
 
 #pragma mark - 读取原 App 的收藏夹
 
-/// 原 App 把位置列表存在 UserDefaults 的 `datas` 键里
-///
-/// 探针实测出来的结构（48 条示例）：
-///   datas = [
-///     { la = 32.877135, lo = 120.161367, faking = "1",
-///       remark = "梓辛村村委会", uid = "074D28D5-...", date = "" },
-///     ...
-///   ]
-///
-/// 注意：原 App 每模拟一次就追加一条，从不按坐标去重，
-/// 所以大量记录的坐标完全相同、remark 都是「无」。
-///
-/// 本插件不再自己存一份，直接读它 ——
-/// 你在原 App 里加的位置，这里立刻能看到。
-@interface LSAppPlaces : NSObject
-
-+ (instancetype)shared;
-
-/// 有备注的位置（remark 不是「无」且非空），按原顺序
-- (NSArray<LSPlace *> *)namedPlaces;
-
-/// 全部记录条数，用于界面提示
-- (NSUInteger)totalCount;
-
-- (void)reload;
-
-@end
-
+// LSAppPlaces 的声明在 LSHistory.h 里，这里只写实现。
 @implementation LSAppPlaces {
     NSArray *_raw;
 }
