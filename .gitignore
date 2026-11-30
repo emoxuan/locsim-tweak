@@ -2,3 +2,4 @@
 *.o
 .DS_Store
 Thumbs.db
+_*.ps1
