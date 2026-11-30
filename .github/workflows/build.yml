@@ -75,9 +75,10 @@ jobs:
             -framework Foundation \
             -framework UIKit \
             -framework CoreGraphics \
+            -framework CoreLocation \
             -install_name "@rpath/LSProbe.dylib" \
             -o LSProbe-arm64.dylib \
-            src/LSProbe.m
+            src/LSProbe.m src/LSHistory.m
 
           echo "--- 探针版产物 ---"
           ls -lh LSProbe-arm64.dylib

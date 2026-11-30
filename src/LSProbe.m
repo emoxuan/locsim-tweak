@@ -9,6 +9,7 @@
 //  这样「原功能操作后」和「插件操作后」两份状态都在同一个文件里，直接对比。
 //
 
+#import "LSHistory.h"
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -347,6 +348,7 @@ static void LSCapture(NSString *note) {
 + (instancetype)shared;
 - (void)capture;
 - (void)showPanel;
+- (void)showPlaces;
 @end
 
 @implementation LSTrigger
@@ -387,13 +389,74 @@ static void LSCapture(NSString *note) {
     [top presentViewController:p animated:YES completion:nil];
 }
 
+/// 探针版也要能切位置，否则没法对比「原功能」和「插件」的差别
+///
+/// 用 action sheet 而不是 table，代码量小，够用。
+- (void)showPlaces {
+    [[LSAppPlaces shared] reload];
+    NSArray<LSPlace *> *places = [[LSAppPlaces shared] namedPlaces];
+
+    UIViewController *top = [self topVC];
+    if (!top) return;
+
+    if (places.count == 0) {
+        UIAlertController *a =
+            [UIAlertController alertControllerWithTitle:@"没有可用位置"
+                                                message:@"原 App 里没有带备注的记录"
+                                         preferredStyle:UIAlertControllerStyleAlert];
+        [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleCancel handler:nil]];
+        [top presentViewController:a animated:YES completion:nil];
+        return;
+    }
+
+    UIAlertController *sheet =
+        [UIAlertController alertControllerWithTitle:@"选择位置"
+                                            message:nil
+                                     preferredStyle:UIAlertControllerStyleActionSheet];
+
+    for (LSPlace *p in places) {
+        NSString *title = [NSString stringWithFormat:@"%@  (%@)", p.name, [p coordinateText]];
+        [sheet addAction:[UIAlertAction actionWithTitle:title
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) {
+            BOOL ok = [[LSLocationDriver shared] applyLatitude:p.latitude
+                                                     longitude:p.longitude];
+            NSString *msg = ok ? [NSString stringWithFormat:@"已切到 %@", p.name]
+                               : @"切换失败";
+            UIAlertController *t =
+                [UIAlertController alertControllerWithTitle:nil
+                                                    message:msg
+                                             preferredStyle:UIAlertControllerStyleAlert];
+            [top presentViewController:t animated:YES completion:^{
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    [t dismissViewControllerAnimated:YES completion:nil];
+                });
+            }];
+        }]];
+    }
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+
+    // iPad 需要锚点
+    if (sheet.popoverPresentationController) {
+        sheet.popoverPresentationController.sourceView = top.view;
+        sheet.popoverPresentationController.sourceRect =
+            CGRectMake(44, top.view.bounds.size.height - 90, 1, 1);
+    }
+
+    [top presentViewController:sheet animated:YES completion:nil];
+}
+
 @end
 
 #pragma mark - 入口
 
 __attribute__((constructor))
 static void LSProbeInit(void) {
-    NSLog(@"[LSProbe] 探针 v3 已加载（手动触发）");
+    NSLog(@"[LSProbe] 探针 v4 已加载（定位 + 快照，都在左侧）");
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
@@ -403,39 +466,58 @@ static void LSProbeInit(void) {
             return;
         }
 
-        // 右下角一个小按钮，点一次拍一张快照
-        UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
-        btn.frame = CGRectMake(0, 0, 54, 54);
-        btn.backgroundColor = [UIColor colorWithRed:0.9 green:0.3 blue:0.2 alpha:0.92];
-        btn.layer.cornerRadius = 27;
-        btn.layer.shadowColor = [UIColor blackColor].CGColor;
-        btn.layer.shadowOpacity = 0.3;
-        btn.layer.shadowRadius = 6;
-
-        if (@available(iOS 13.0, *)) {
-            [btn setImage:[UIImage systemImageNamed:@"camera.fill"] forState:UIControlStateNormal];
-            btn.tintColor = [UIColor whiteColor];
-        } else {
-            [btn setTitle:@"拍照" forState:UIControlStateNormal];
-            [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-            btn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
-        }
-
-        [btn addTarget:[LSTrigger shared]
-                action:@selector(capture)
-      forControlEvents:UIControlEventTouchUpInside];
-
-        CGFloat bottomInset = 90;
+        // 两个按钮都放左侧，避开右下角原 App 的定位按钮
+        CGFloat bottom = 90;
         if (@available(iOS 11.0, *)) {
-            bottomInset = win.safeAreaInsets.bottom + 90;
+            bottom = win.safeAreaInsets.bottom + 90;
         }
-        btn.center = CGPointMake(win.bounds.size.width - 44,
-                                 win.bounds.size.height - bottomInset);
-        btn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
-                               UIViewAutoresizingFlexibleTopMargin;
-        btn.tag = 998877;
 
-        [win addSubview:btn];
-        NSLog(@"[LSProbe] 快照按钮已挂到右下角（红色相机图标）");
+        // 蓝色书签：选择位置（和正式版一致）
+        UIButton *place = [UIButton buttonWithType:UIButtonTypeSystem];
+        place.frame = CGRectMake(0, 0, 54, 54);
+        place.backgroundColor = [UIColor colorWithRed:0.11 green:0.44 blue:0.86 alpha:0.92];
+        place.layer.cornerRadius = 27;
+        place.layer.shadowColor = [UIColor blackColor].CGColor;
+        place.layer.shadowOpacity = 0.28;
+        place.layer.shadowRadius = 8;
+        if (@available(iOS 13.0, *)) {
+            [place setImage:[UIImage systemImageNamed:@"bookmark.fill"] forState:UIControlStateNormal];
+            place.tintColor = [UIColor whiteColor];
+        } else {
+            [place setTitle:@"位置" forState:UIControlStateNormal];
+            [place setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        }
+        [place addTarget:[LSTrigger shared]
+                  action:@selector(showPlaces)
+        forControlEvents:UIControlEventTouchUpInside];
+        place.center = CGPointMake(44, win.bounds.size.height - bottom);
+        place.autoresizingMask = UIViewAutoresizingFlexibleRightMargin |
+                                 UIViewAutoresizingFlexibleTopMargin;
+        [win addSubview:place];
+
+        // 红色相机：拍快照，放在书签正上方
+        UIButton *snap = [UIButton buttonWithType:UIButtonTypeSystem];
+        snap.frame = CGRectMake(0, 0, 54, 54);
+        snap.backgroundColor = [UIColor colorWithRed:0.90 green:0.30 blue:0.20 alpha:0.92];
+        snap.layer.cornerRadius = 27;
+        snap.layer.shadowColor = [UIColor blackColor].CGColor;
+        snap.layer.shadowOpacity = 0.28;
+        snap.layer.shadowRadius = 8;
+        if (@available(iOS 13.0, *)) {
+            [snap setImage:[UIImage systemImageNamed:@"camera.fill"] forState:UIControlStateNormal];
+            snap.tintColor = [UIColor whiteColor];
+        } else {
+            [snap setTitle:@"快照" forState:UIControlStateNormal];
+            [snap setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        }
+        [snap addTarget:[LSTrigger shared]
+                 action:@selector(capture)
+       forControlEvents:UIControlEventTouchUpInside];
+        snap.center = CGPointMake(44, win.bounds.size.height - bottom - 66);
+        snap.autoresizingMask = UIViewAutoresizingFlexibleRightMargin |
+                                UIViewAutoresizingFlexibleTopMargin;
+        [win addSubview:snap];
+
+        NSLog(@"[LSProbe] 两个按钮已挂到左侧（书签=定位，相机=快照）");
     });
 }
