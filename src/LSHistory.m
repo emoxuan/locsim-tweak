@@ -82,6 +82,49 @@
     return out;
 }
 
+/// 把指定坐标那条的 faking 置 "1"，其余置 "0"
+///
+/// 原 App 的图标读的是每条的 faking 字段，
+/// 不是我以为的 USERDEFAULT_APP_LS_STATE_ISON。
+/// 传 NaN 表示全部清空。
+- (void)markFakingLatitude:(double)latitude longitude:(double)longitude {
+    if (![_raw isKindOfClass:[NSArray class]]) return;
+
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    BOOL clearAll = isnan(latitude) || isnan(longitude);
+
+    NSMutableArray *updated = [NSMutableArray arrayWithCapacity:_raw.count];
+    NSUInteger marked = 0;
+
+    for (id item in _raw) {
+        if (![item isKindOfClass:[NSDictionary class]]) {
+            [updated addObject:item];
+            continue;
+        }
+        NSMutableDictionary *d = [item mutableCopy];
+
+        BOOL hit = NO;
+        if (!clearAll) {
+            double la = [d[@"la"] doubleValue];
+            double lo = [d[@"lo"] doubleValue];
+            if (fabs(la - latitude) < 1e-6 && fabs(lo - longitude) < 1e-6) {
+                hit = YES;
+            }
+        }
+
+        d[@"faking"] = hit ? @"1" : @"0";
+        if (hit) marked++;
+        [updated addObject:d];
+    }
+
+    [ud setObject:updated forKey:@"datas"];
+    [ud synchronize];
+
+    _raw = updated;
+    LSLOG(@"已把 %lu 条标记为 faking=1（共 %lu 条）",
+          (unsigned long)marked, (unsigned long)updated.count);
+}
+
 @end
 
 #pragma mark - LSPlace
@@ -219,7 +262,11 @@
                             la, lo, encStr];
             LSLOG(@"%@", _lastAttempt);
 
-            // 同步原 App 的状态标记，否则左上角图标不会亮
+            // 关键：把 datas 里对应那条的 faking 置 1
+            // 左上角图标读的是这个字段，不是我以为的总开关键
+            [[LSAppPlaces shared] markFakingLatitude:la longitude:lo];
+
+            // 再同步总开关，双保险
             [self syncAppStateFlag:YES];
             _isSimulating = YES;
             return YES;
@@ -271,6 +318,7 @@
                     @"CLSimulationManager append+start (%.6f, %.6f)", la, lo];
     LSLOG(@"%@", _lastAttempt);
 
+    [[LSAppPlaces shared] markFakingLatitude:la longitude:lo];
     [self syncAppStateFlag:YES];
     _isSimulating = YES;
     return YES;
@@ -317,6 +365,7 @@
         }
     }
     _isSimulating = NO;
+    [[LSAppPlaces shared] markFakingLatitude:NAN longitude:NAN];
     [self syncAppStateFlag:NO];
 }
 

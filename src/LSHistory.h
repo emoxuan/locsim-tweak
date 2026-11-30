@@ -61,6 +61,15 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)reload;
 
+/// 把指定坐标的记录标成「正在模拟」
+///
+/// 原 App 的 datas 里每条都有 faking 字段：
+///   faking = "1" 表示这条正在生效，其余都是 "0"。
+/// 左上角那个图标读的就是它 —— 不是我以为的那个总开关键。
+///
+/// 传入 nil 表示全部置 "0"（停止模拟）。
+- (void)markFakingLatitude:(double)latitude longitude:(double)longitude;
+
 @end
 
 /// 定位调用封装
