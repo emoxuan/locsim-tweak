@@ -113,31 +113,29 @@ jobs:
 
           echo "全部校验通过"
 
-      - name: 打包
+      - name: 重命名产物
         run: |
           set -euo pipefail
           SHA_SHORT=$(echo "${GITHUB_SHA}" | cut -c1-7)
-          DATE=$(date +%Y%m%d)
-          NAME="locsim-tweak-${DATE}-${SHA_SHORT}"
 
-          mkdir -p -m 755 out
-          cp LSHistory-arm64.dylib out/
-          cp LSProbe-arm64.dylib out/
-          cp src/README-dylib.txt out/使用说明.txt 2>/dev/null || true
+          # 直接发布 dylib，不打 zip。
+          # TrollFools 是从「文件」里选 dylib 注入的，
+          # 给它一个 zip 反而要多一步解压。
+          # 文件名带上提交号，方便区分版本。
+          cp LSProbe-arm64.dylib   "LSProbe-${SHA_SHORT}.dylib"
+          cp LSHistory-arm64.dylib "LSHistory-${SHA_SHORT}.dylib"
 
-          cd out
-          zip -qry "../${NAME}.zip" .
-          cd ..
-          ls -lh "${NAME}.zip"
+          ls -lh ./*.dylib
 
-          echo "ARTIFACT_NAME=${NAME}" >> "$GITHUB_ENV"
           echo "SHA_SHORT=${SHA_SHORT}" >> "$GITHUB_ENV"
 
       - name: 上传产物
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ env.ARTIFACT_NAME }}
-          path: ${{ env.ARTIFACT_NAME }}.zip
+          name: dylibs-${{ env.SHA_SHORT }}
+          path: |
+            LSProbe-${{ env.SHA_SHORT }}.dylib
+            LSHistory-${{ env.SHA_SHORT }}.dylib
           if-no-files-found: error
           retention-days: 14
 
@@ -158,22 +156,22 @@ jobs:
             git log --no-merges --pretty=format:'- %s' "$RANGE" 2>/dev/null || echo "- (无提交)"
             echo ""
             echo ""
-            echo "## 用法"
-            echo ""
-            echo "用 TrollFools 注入到「虚拟定位」App，**不要手动改 IPA**。"
-            echo ""
-            echo "1. 先装 \`LSProbe-arm64.dylib\`，确认 App 能正常启动（只打日志，不改界面）"
-            echo "2. 确认没问题后换成 \`LSHistory-arm64.dylib\`"
-            echo "3. 打开 App，右下角出现蓝色圆形按钮，点它管理位置"
+            echo "## 下载哪个"
             echo ""
             echo "| 文件 | 用途 |"
             echo "| --- | --- |"
-            echo "| \`LSHistory-arm64.dylib\` | 正式版，带悬浮按钮 |"
-            echo "| \`LSProbe-arm64.dylib\` | 探针版，只打日志 |"
+            echo "| \`LSProbe-${SHA_SHORT}.dylib\` | **探针版**，只打印诊断信息，不改界面 |"
+            echo "| \`LSHistory-${SHA_SHORT}.dylib\` | 正式版，带悬浮按钮和位置列表 |"
             echo ""
-            echo "## 详细日志"
+            echo "**先装探针版**，确认 App 能正常启动、看诊断输出，再换正式版。"
             echo ""
-            echo "连接 Console.app 或用 TrollFools 的日志，过滤 \`[LSHistory]\` 或 \`[LSProbe]\`。"
+            echo "## 怎么装"
+            echo ""
+            echo "1. 下载 \`.dylib\` 文件，在「文件」App 里能找到"
+            echo "2. 打开 TrollFools → 选「虚拟定位」→ 注入 dylib → 选刚下载的文件"
+            echo "3. 打开 App"
+            echo ""
+            echo "不用解压，也不用改 IPA。TrollFools 直接吃 dylib。"
           } > "$NOTES"
           echo "NOTES=$NOTES" >> "$GITHUB_ENV"
 
@@ -183,7 +181,9 @@ jobs:
           tag_name: build-${{ env.SHA_SHORT }}
           name: build-${{ env.SHA_SHORT }}
           body_path: ${{ env.NOTES }}
-          files: ${{ env.ARTIFACT_NAME }}.zip
+          files: |
+            LSProbe-${{ env.SHA_SHORT }}.dylib
+            LSHistory-${{ env.SHA_SHORT }}.dylib
           fail_on_unmatched_files: true
           draft: false
           prerelease: true
