@@ -134,11 +134,11 @@
 
 @implementation LSLocationDriver {
     Class _simClass;
+    BOOL _isSimulating;
 }
 
-// _swapCoordinates 由头文件的 property 自动合成，
-// 但这里显式写 getter/setter，避免 readonly 声明冲突
 @synthesize swapCoordinates = _swapCoordinates;
+@synthesize isSimulating = _isSimulating;
 
 + (instancetype)shared {
     static LSLocationDriver *s;
@@ -218,6 +218,10 @@
                             @"GPSManager startLocationSimulation:longitude: (%.6f, %.6f) 编码=%@",
                             la, lo, encStr];
             LSLOG(@"%@", _lastAttempt);
+
+            // 同步原 App 的状态标记，否则左上角图标不会亮
+            [self syncAppStateFlag:YES];
+            _isSimulating = YES;
             return YES;
         }
         LSLOG(@"GPSManager 存在但没有 startLocationSimulation:longitude:");
@@ -266,17 +270,54 @@
     _lastAttempt = [NSString stringWithFormat:
                     @"CLSimulationManager append+start (%.6f, %.6f)", la, lo];
     LSLOG(@"%@", _lastAttempt);
+
+    [self syncAppStateFlag:YES];
+    _isSimulating = YES;
     return YES;
 }
 
-- (void)stop {
-    id mgr = [self simulationManager];
-    if (!mgr) return;
-    SEL stop = NSSelectorFromString(@"stopLocationSimulation");
-    if ([mgr respondsToSelector:stop]) {
-        ((void(*)(id, SEL))objc_msgSend)(mgr, stop);
-        LSLOG(@"已停止");
+/// 同步原 App 的「虚拟定位已开启」标记
+///
+/// 探针日志里看到 UserDefaults 有 USERDEFAULT_APP_LS_STATE_ISON，
+/// 值为 "1" 表示开着。原 App 左上角那个图标就是读它。
+///
+/// 我之前只调了定位接口，没动这个标记，所以：
+/// 位置确实变了，但界面上的图标不亮，看不出是否在模拟。
+- (void)syncAppStateFlag:(BOOL)on {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setObject:(on ? @"1" : @"0") forKey:@"USERDEFAULT_APP_LS_STATE_ISON"];
+    [ud synchronize];
+    LSLOG(@"已同步 USERDEFAULT_APP_LS_STATE_ISON = %@", on ? @"1" : @"0");
+
+    // 再发个通知，让原 App 的界面去刷新
+    // 它有个 selector 叫 receivedLSStateChangedNoti:
+    Class appDel = NSClassFromString(@"AppDelegate");
+    id target = [UIApplication sharedApplication].delegate;
+    (void)appDel;
+
+    SEL notiSel = NSSelectorFromString(@"receivedLSStateChangedNoti:");
+    if (target && [target respondsToSelector:notiSel]) {
+        ((void(*)(id, SEL, id))objc_msgSend)(target, notiSel, nil);
+        LSLOG(@"已通知 AppDelegate 刷新状态");
     }
+
+    // 兜底：广播一个同名通知，谁注册了谁能收到
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"LSStateChanged"
+                                                        object:nil];
+}
+
+- (void)stop {
+    // 先走原来的停止接口
+    id mgr = [self simulationManager];
+    if (mgr) {
+        SEL stop = NSSelectorFromString(@"stopLocationSimulation");
+        if ([mgr respondsToSelector:stop]) {
+            ((void(*)(id, SEL))objc_msgSend)(mgr, stop);
+            LSLOG(@"已停止模拟");
+        }
+    }
+    _isSimulating = NO;
+    [self syncAppStateFlag:NO];
 }
 
 - (NSString *)diagnostics {

@@ -90,6 +90,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)applyLatitude:(double)latitude longitude:(double)longitude;
 - (void)stop;
 
+/// 是否正在模拟（自己维护，供界面显示）
+@property (nonatomic, readonly) BOOL isSimulating;
+
 - (NSString *)diagnostics;
 
 @end
