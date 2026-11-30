@@ -516,17 +516,19 @@
                 [out appendFormat:@"    编码: %s\n", e ? e : "?"];
             }
 
-            [out appendString:@"\n--- GPSManager 全部实例方法 ---\n"];
-            unsigned int gn = 0;
-            Method *gl = class_copyMethodList(gps, &gn);
-            if (gl) {
-                for (unsigned int i = 0; i < gn; i++) {
-                    const char *e = method_getTypeEncoding(gl[i]);
-                    [out appendFormat:@"  %s\n      %s\n",
-                        sel_getName(method_getName(gl[i])), e ? e : "?"];
-                }
-                free(gl);
-            }
+            // 不再遍历 GPSManager 的方法列表
+            //
+            // 两份崩溃日志（23:04 和 00:08）堆栈完全一样，都停在
+            //   class_copyMethodList → EXC_BAD_ACCESS / SIGSEGV
+            // 这个类的 method list 结构异常（静态分析时看到 entsize=12 但
+            // count=0），遍历会踩到无效指针。
+            //
+            // 而且 @try/@catch 抓不到 SIGSEGV —— 那是信号不是异常，
+            // 之前加的保护完全没用。
+            //
+            // 所以这里只查我们真正需要的那一个方法（上面已查），
+            // 不做全量遍历。
+            [out appendString:@"（跳过全量方法遍历：该类的 method list 结构异常，遍历会崩溃）\n"];
         }
     } @catch (NSException *e) {
         [out appendFormat:@"GPSManager 查询异常: %@\n", e.reason];
