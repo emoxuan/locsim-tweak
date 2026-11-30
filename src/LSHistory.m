@@ -372,34 +372,74 @@
     return YES;
 }
 
-/// 同步原 App 的「虚拟定位已开启」标记
+/// 同步原 App 的「虚拟定位已开启」标记，并通知界面刷新
 ///
-/// 探针日志里看到 UserDefaults 有 USERDEFAULT_APP_LS_STATE_ISON，
-/// 值为 "1" 表示开着。原 App 左上角那个图标就是读它。
+/// 探针 v5（hook NSNotificationCenter）抓到了确凿的名字：
 ///
-/// 我之前只调了定位接口，没动这个标记，所以：
-/// 位置确实变了，但界面上的图标不亮，看不出是否在模拟。
+///   注册 NOTIFICATION_APP_LS_STATE_ISON  [HomeVC receivedLSStateChangedNoti:]
+///
+/// 也就是说:
+///   - 通知名是字符串常量 NOTIFICATION_APP_LS_STATE_ISON
+///     （它的值就是 "NOTIFICATION_APP_LS_STATE_ISON"，不是 LSStateChanged）
+///   - 监听者是 HomeVC，方法是 receivedLSStateChangedNoti:
+///
+/// 之前我一直发 "LSStateChanged"，收不到，所以界面不刷新。
+/// 而重启后界面会重新读 UserDefaults，所以看起来「重启就对了」。
 - (void)syncAppStateFlag:(BOOL)on {
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     [ud setObject:(on ? @"1" : @"0") forKey:@"USERDEFAULT_APP_LS_STATE_ISON"];
     [ud synchronize];
     LSLOG(@"已同步 USERDEFAULT_APP_LS_STATE_ISON = %@", on ? @"1" : @"0");
 
-    // 再发个通知，让原 App 的界面去刷新
-    // 它有个 selector 叫 receivedLSStateChangedNoti:
-    Class appDel = NSClassFromString(@"AppDelegate");
-    id target = [UIApplication sharedApplication].delegate;
-    (void)appDel;
+    // 正确的通知名（探针实测）
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:@"NOTIFICATION_APP_LS_STATE_ISON"
+                      object:nil];
+    LSLOG(@"已发通知 NOTIFICATION_APP_LS_STATE_ISON");
 
-    SEL notiSel = NSSelectorFromString(@"receivedLSStateChangedNoti:");
-    if (target && [target respondsToSelector:notiSel]) {
-        ((void(*)(id, SEL, id))objc_msgSend)(target, notiSel, nil);
-        LSLOG(@"已通知 AppDelegate 刷新状态");
+    // 双保险：直接调一次 HomeVC 的处理方法
+    // （有些实现只监听通知、有些方法也能直接触发，两边都试）
+    Class homeCls = NSClassFromString(@"HomeVC");
+    if (homeCls) {
+        // 从窗口层级里找 HomeVC 实例
+        UIWindow *win = nil;
+        if (@available(iOS 13.0, *)) {
+            for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+                if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+                for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                    if (w.isKeyWindow) { win = w; break; }
+                }
+                if (win) break;
+            }
+        }
+        if (!win) win = UIApplication.sharedApplication.keyWindow;
+
+        NSMutableArray *stack = [NSMutableArray array];
+        if (win.rootViewController) [stack addObject:win.rootViewController];
+        SEL notiSel = NSSelectorFromString(@"receivedLSStateChangedNoti:");
+        while (stack.count) {
+            id vc = stack.lastObject;
+            [stack removeLastObject];
+            if ([vc isKindOfClass:homeCls] && [vc respondsToSelector:notiSel]) {
+                ((void(*)(id, SEL, id))objc_msgSend)(vc, notiSel, nil);
+                LSLOG(@"已直接调用 HomeVC receivedLSStateChangedNoti:");
+                break;
+            }
+            if ([vc isKindOfClass:[UINavigationController class]]) {
+                for (UIViewController *c in ((UINavigationController *)vc).viewControllers) {
+                    [stack addObject:c];
+                }
+            } else if ([vc isKindOfClass:[UITabBarController class]]) {
+                for (UIViewController *c in ((UITabBarController *)vc).viewControllers) {
+                    [stack addObject:c];
+                }
+            }
+            if ([vc isKindOfClass:[UIViewController class]]) {
+                UIViewController *p = ((UIViewController *)vc).presentedViewController;
+                if (p) [stack addObject:p];
+            }
+        }
     }
-
-    // 兜底：广播一个同名通知，谁注册了谁能收到
-    [[NSNotificationCenter defaultCenter] postNotificationName:@"LSStateChanged"
-                                                        object:nil];
 }
 
 - (void)stop {
