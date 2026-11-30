@@ -65,19 +65,27 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// 定位调用封装
 ///
-/// 探针实测的方法列表：
-///   - startLocationSimulation        （无参数）
-///   - appendSimulatedLocation:       （一个坐标）
-///   - clearSimulatedLocations
-///   - stopLocationSimulation
+/// 这里放弃「自己调系统私有类」的做法，改成优先调用原 App 自己的
+/// GPSManager startLocationSimulation:longitude: ——
+/// 那是它点「开始定位」时走的同一条路径，参数语义、坐标转换
+/// 都由它自己处理，不用我猜。
 ///
-/// 正确顺序：clear → append(坐标) → start。
+/// 之前的教训：CLSimulationManager 只有无参数的 startLocationSimulation
+/// 和 appendSimulatedLocation:，我按方法名猜了个 startLocationSimulation:longitude:
+/// 去调，虽然编译通过，但行为和数据都对不上。
 @interface LSLocationDriver : NSObject
 
 + (instancetype)shared;
 
 @property (nonatomic, readonly) BOOL available;
 @property (nonatomic, copy, readonly) NSString *lastAttempt;
+
+/// 经纬度是否互换再传
+///
+/// 原 App 存的是 lo（经度）在前、la（纬度）在后，
+/// 它的方法签名是 startLocationSimulation:longitude: ——
+/// 第一个参数名没写，有可能是经度。留个开关实测。
+@property (nonatomic, assign) BOOL swapCoordinates;
 
 - (BOOL)applyLatitude:(double)latitude longitude:(double)longitude;
 - (void)stop;

@@ -136,6 +136,10 @@
     Class _simClass;
 }
 
+// _swapCoordinates 由头文件的 property 自动合成，
+// 但这里显式写 getter/setter，避免 readonly 声明冲突
+@synthesize swapCoordinates = _swapCoordinates;
+
 + (instancetype)shared {
     static LSLocationDriver *s;
     static dispatch_once_t once;
@@ -156,31 +160,75 @@
 }
 
 - (BOOL)available {
-    return _simClass != nil;
+    return _simClass != nil || NSClassFromString(@"GPSManager") != nil;
 }
 
-/// CLSimulationManager 没有 defaultManager/sharedManager，
-/// 实例是这个点号类自己 new 出来的（探针确认三个单例方法都不存在）。
+/// 优先走原 App 自己的 GPSManager
+///
+/// 为什么不直接调 CLSimulationManager：
+/// 原 App 二进制里有 TQLocationConverter 和 isLocationOutOfChina:，
+/// 这是 GCJ-02（火星坐标）转换的标准标志。
+/// 也就是说它存的是地图坐标，喂给 locationd 之前要转成 WGS-84。
+///
+/// 我跳过它直接 append，等于用没转换的坐标去模拟，
+/// 位置自然偏几百米，看起来就是「对不上」。
+- (id)gpsManager {
+    Class cls = NSClassFromString(@"GPSManager");
+    if (!cls) return nil;
+
+    for (NSString *selName in @[@"defaultManager", @"sharedManager", @"sharedInstance"]) {
+        SEL s = NSSelectorFromString(selName);
+        if ([cls respondsToSelector:s]) {
+            id m = ((id(*)(id, SEL))objc_msgSend)(cls, s);
+            if (m) return m;
+        }
+    }
+    // 单例方法都没有就自己造一个
+    return ((id(*)(id, SEL))objc_msgSend)(cls, @selector(new));
+}
+
 - (id)simulationManager {
     if (!_simClass) return nil;
     return ((id(*)(id, SEL))objc_msgSend)(_simClass, @selector(new));
 }
 
-/// 按真实 API 顺序切位置
-///
-/// 探针打出来的方法列表说明真相：
-///   - startLocationSimulation      ← 无参数
-///   - appendSimulatedLocation:     ← 收一个坐标
-///   - clearSimulatedLocations
-///   - stopLocationSimulation
-///
-/// 所以正确顺序是：clear → append(坐标) → start。
-/// 之前我调的 startLocationSimulation:longitude: 根本不存在，
-/// 属于凭方法名猜测，是错的。
 - (BOOL)applyLatitude:(double)latitude longitude:(double)longitude {
+    double la = latitude;
+    double lo = longitude;
+    if (_swapCoordinates) {
+        la = longitude;
+        lo = latitude;
+    }
+
+    // ---- 路线 A：原 App 自己的 GPSManager ----
+    //
+    // 这是它点「开始定位」时走的同一条路，坐标转换、连接、
+    // 场景设置都由它自己处理，我不用猜。
+    id gps = [self gpsManager];
+    if (gps) {
+        SEL sel = NSSelectorFromString(@"startLocationSimulation:longitude:");
+        if ([gps respondsToSelector:sel]) {
+            Method m = class_getInstanceMethod([gps class], sel);
+            const char *enc = m ? method_getTypeEncoding(m) : NULL;
+            NSString *encStr = enc ? [NSString stringWithUTF8String:enc] : @"?";
+
+            ((void(*)(id, SEL, double, double))objc_msgSend)(gps, sel, la, lo);
+
+            _lastAttempt = [NSString stringWithFormat:
+                            @"GPSManager startLocationSimulation:longitude: (%.6f, %.6f) 编码=%@",
+                            la, lo, encStr];
+            LSLOG(@"%@", _lastAttempt);
+            return YES;
+        }
+        LSLOG(@"GPSManager 存在但没有 startLocationSimulation:longitude:");
+    } else {
+        LSLOG(@"找不到 GPSManager");
+    }
+
+    // ---- 路线 B：直接调 CLSimulationManager（兜底）----
     id mgr = [self simulationManager];
     if (!mgr) {
-        _lastAttempt = @"拿不到 CLSimulationManager 实例";
+        _lastAttempt = @"GPSManager 和 CLSimulationManager 都拿不到";
         LSLOG(@"%@", _lastAttempt);
         return NO;
     }
@@ -190,22 +238,18 @@
     SEL start  = NSSelectorFromString(@"startLocationSimulation");
 
     if (![mgr respondsToSelector:append] || ![mgr respondsToSelector:start]) {
-        _lastAttempt = @"缺少 appendSimulatedLocation: 或 startLocationSimulation";
+        _lastAttempt = @"CLSimulationManager 缺少必要方法";
         LSLOG(@"%@", _lastAttempt);
         return NO;
     }
 
-    // 1. 清掉旧点
     if ([mgr respondsToSelector:clear]) {
         ((void(*)(id, SEL))objc_msgSend)(mgr, clear);
     }
 
-    // 2. 追加新坐标
-    CLLocationCoordinate2D coord = CLLocationCoordinate2DMake(latitude, longitude);
-    CLLocation *loc = [[CLLocation alloc] initWithLatitude:coord.latitude
-                                                 longitude:coord.longitude];
+    CLLocationCoordinate2D coord = CLLocationCoordinate2DMake(la, lo);
+    CLLocation *loc = [[CLLocation alloc] initWithLatitude:la longitude:lo];
 
-    // 看类型编码确认它要 CLLocation 还是结构体
     Method m = class_getInstanceMethod([mgr class], append);
     const char *enc = m ? method_getTypeEncoding(m) : NULL;
     NSString *encStr = enc ? [NSString stringWithUTF8String:enc] : @"";
@@ -213,18 +257,15 @@
 
     if (takesStruct) {
         ((void(*)(id, SEL, CLLocationCoordinate2D))objc_msgSend)(mgr, append, coord);
-        _lastAttempt = @"append(结构体)";
     } else {
         ((void(*)(id, SEL, id))objc_msgSend)(mgr, append, loc);
-        _lastAttempt = @"append(CLLocation)";
     }
-    LSLOG(@"%@ 编码=%@", _lastAttempt, encStr);
 
-    // 3. 启动
     ((void(*)(id, SEL))objc_msgSend)(mgr, start);
-    LSLOG(@"已启动模拟 %.6f, %.6f", latitude, longitude);
 
-    _lastAttempt = [NSString stringWithFormat:@"已切换（%@）", _lastAttempt];
+    _lastAttempt = [NSString stringWithFormat:
+                    @"CLSimulationManager append+start (%.6f, %.6f)", la, lo];
+    LSLOG(@"%@", _lastAttempt);
     return YES;
 }
 
@@ -240,21 +281,55 @@
 
 - (NSString *)diagnostics {
     NSMutableString *out = [NSMutableString string];
-    Class cls = NSClassFromString(@"CLSimulationManager");
-    [out appendFormat:@"CLSimulationManager: %@\n\n", cls ? @"找到" : @"没找到"];
-    if (!cls) return out;
 
     [out appendFormat:@"datas 原始条数: %lu\n",
         (unsigned long)[[LSAppPlaces shared] totalCount]];
     [out appendFormat:@"有备注且去重后: %lu\n\n",
         (unsigned long)[[LSAppPlaces shared] namedPlaces].count];
 
-    [out appendString:@"--- 实例方法（含类型编码）---\n"];
+    // 关键：GPSManager 是否存在、有没有那个两参方法
+    //
+    // 原 App 点「开始定位」走的是它自己的 GPSManager，
+    // 内部还会做 GCJ-02 → WGS-84 转换（TQLocationConverter）。
+    // 走这条路才能和原 App 显示的位置对齐。
+    Class gps = NSClassFromString(@"GPSManager");
+    [out appendFormat:@"GPSManager: %@\n", gps ? @"找到 ✅" : @"没找到 ❌"];
+
+    if (gps) {
+        id g = [self gpsManager];
+        [out appendFormat:@"实例: %@\n", g ? NSStringFromClass([g class]) : @"nil"];
+
+        SEL two = NSSelectorFromString(@"startLocationSimulation:longitude:");
+        BOOL has2 = [g respondsToSelector:two];
+        [out appendFormat:@"startLocationSimulation:longitude: %@\n", has2 ? @"有 ✅" : @"无 ❌"];
+        if (has2) {
+            Method m = class_getInstanceMethod([g class], two);
+            const char *e = m ? method_getTypeEncoding(m) : NULL;
+            [out appendFormat:@"    编码: %s\n", e ? e : "?"];
+        }
+
+        [out appendString:@"\n--- GPSManager 全部实例方法 ---\n"];
+        unsigned int gn = 0;
+        Method *gl = class_copyMethodList(gps, &gn);
+        for (unsigned int i = 0; i < gn; i++) {
+            const char *e = method_getTypeEncoding(gl[i]);
+            [out appendFormat:@"  %s\n      %s\n",
+                sel_getName(method_getName(gl[i])), e ? e : "?"];
+        }
+        free(gl);
+    }
+
+    Class cls = NSClassFromString(@"CLSimulationManager");
+    [out appendFormat:@"\n\nCLSimulationManager: %@\n", cls ? @"找到" : @"没找到"];
+    if (!cls) return out;
+
+    [out appendString:@"--- CLSimulationManager 实例方法 ---\n"];
     unsigned int n = 0;
     Method *list = class_copyMethodList(cls, &n);
     for (unsigned int i = 0; i < n; i++) {
         const char *e = method_getTypeEncoding(list[i]);
-        [out appendFormat:@"  %s\n      %s\n", sel_getName(method_getName(list[i])), e ? e : "?"];
+        [out appendFormat:@"  %s\n      %s\n",
+            sel_getName(method_getName(list[i])), e ? e : "?"];
     }
     free(list);
     return out;
