@@ -261,15 +261,19 @@
     Class cls = NSClassFromString(@"GPSManager");
     if (!cls) return nil;
 
-    for (NSString *selName in @[@"defaultManager", @"sharedManager", @"sharedInstance"]) {
+    // sharedInstance 优先（探针实测这个类有它）
+    for (NSString *selName in @[@"sharedInstance", @"defaultManager", @"sharedManager"]) {
         SEL s = NSSelectorFromString(selName);
         if ([cls respondsToSelector:s]) {
             id m = ((id(*)(id, SEL))objc_msgSend)(cls, s);
             if (m) return m;
         }
     }
-    // 单例方法都没有就自己造一个
-    return ((id(*)(id, SEL))objc_msgSend)(cls, @selector(new));
+    // 不再用 [new] 兜底：
+    // GPSManager 裸构造的实例可能未初始化内部连接，
+    // 直接调方法有崩溃风险，拿不到单例就放弃这条路。
+    LSLOG(@"GPSManager 单例都没拿到，跳过");
+    return nil;
 }
 
 - (id)simulationManager {
@@ -457,59 +461,98 @@
     [self syncAppStateFlag:NO];
 }
 
+/// 诊断：列出定位接口的真实方法签名
+///
+/// 用户反馈点「诊断」会闪退。分析下来最可能的原因是
+/// gpsManager 拿不到单例时走了 `[GPSManager new]` ——
+/// 那个类可能要求先建连接，裸 new 出来的实例一碰就崩。
+///
+/// 所以这里全部按「只读、可失败」的方式写：
+///   - 不 new 任何实例，只在能拿到单例时才继续
+///   - 每一段都包 @try/@catch，单点失败不影响整体
+///   - 最后一定有返回值，不会再因为异常往上冒而崩溃
 - (NSString *)diagnostics {
     NSMutableString *out = [NSMutableString string];
 
-    [out appendFormat:@"datas 原始条数: %lu\n",
-        (unsigned long)[[LSAppPlaces shared] totalCount]];
-    [out appendFormat:@"有备注且去重后: %lu\n\n",
-        (unsigned long)[[LSAppPlaces shared] namedPlaces].count];
-
-    // 关键：GPSManager 是否存在、有没有那个两参方法
-    //
-    // 原 App 点「开始定位」走的是它自己的 GPSManager，
-    // 内部还会做 GCJ-02 → WGS-84 转换（TQLocationConverter）。
-    // 走这条路才能和原 App 显示的位置对齐。
-    Class gps = NSClassFromString(@"GPSManager");
-    [out appendFormat:@"GPSManager: %@\n", gps ? @"找到 ✅" : @"没找到 ❌"];
-
-    if (gps) {
-        id g = [self gpsManager];
-        [out appendFormat:@"实例: %@\n", g ? NSStringFromClass([g class]) : @"nil"];
-
-        SEL two = NSSelectorFromString(@"startLocationSimulation:longitude:");
-        BOOL has2 = [g respondsToSelector:two];
-        [out appendFormat:@"startLocationSimulation:longitude: %@\n", has2 ? @"有 ✅" : @"无 ❌"];
-        if (has2) {
-            Method m = class_getInstanceMethod([g class], two);
-            const char *e = m ? method_getTypeEncoding(m) : NULL;
-            [out appendFormat:@"    编码: %s\n", e ? e : "?"];
-        }
-
-        [out appendString:@"\n--- GPSManager 全部实例方法 ---\n"];
-        unsigned int gn = 0;
-        Method *gl = class_copyMethodList(gps, &gn);
-        for (unsigned int i = 0; i < gn; i++) {
-            const char *e = method_getTypeEncoding(gl[i]);
-            [out appendFormat:@"  %s\n      %s\n",
-                sel_getName(method_getName(gl[i])), e ? e : "?"];
-        }
-        free(gl);
+    // 1. datas 概况
+    @try {
+        [out appendFormat:@"datas 原始条数: %lu\n",
+            (unsigned long)[[LSAppPlaces shared] totalCount]];
+        [out appendFormat:@"有备注且去重后: %lu\n\n",
+            (unsigned long)[[LSAppPlaces shared] namedPlaces].count];
+    } @catch (NSException *e) {
+        [out appendFormat:@"datas 读取异常: %@\n\n", e.reason];
     }
 
-    Class cls = NSClassFromString(@"CLSimulationManager");
-    [out appendFormat:@"\n\nCLSimulationManager: %@\n", cls ? @"找到" : @"没找到"];
-    if (!cls) return out;
+    // 2. GPSManager（只查询，不创建实例）
+    @try {
+        Class gps = NSClassFromString(@"GPSManager");
+        [out appendFormat:@"GPSManager: %@\n", gps ? @"找到 ✅" : @"没找到 ❌"];
 
-    [out appendString:@"--- CLSimulationManager 实例方法 ---\n"];
-    unsigned int n = 0;
-    Method *list = class_copyMethodList(cls, &n);
-    for (unsigned int i = 0; i < n; i++) {
-        const char *e = method_getTypeEncoding(list[i]);
-        [out appendFormat:@"  %s\n      %s\n",
-            sel_getName(method_getName(list[i])), e ? e : "?"];
+        if (gps) {
+            id g = nil;
+            for (NSString *selName in @[@"sharedInstance", @"defaultManager", @"sharedManager"]) {
+                SEL s = NSSelectorFromString(selName);
+                if ([gps respondsToSelector:s]) {
+                    g = ((id(*)(id, SEL))objc_msgSend)(gps, s);
+                    if (g) {
+                        [out appendFormat:@"单例 %@ = %@\n",
+                            selName, NSStringFromClass([g class])];
+                        break;
+                    }
+                }
+            }
+            if (!g) {
+                [out appendFormat:@"单例: 都没拿到（不主动 new，避免崩溃）\n"];
+            }
+
+            SEL two = NSSelectorFromString(@"startLocationSimulation:longitude:");
+            BOOL has2 = [gps instancesRespondToSelector:two];
+            [out appendFormat:@"startLocationSimulation:longitude: %@\n",
+                has2 ? @"有 ✅" : @"无 ❌"];
+            if (has2) {
+                Method m = class_getInstanceMethod(gps, two);
+                const char *e = m ? method_getTypeEncoding(m) : NULL;
+                [out appendFormat:@"    编码: %s\n", e ? e : "?"];
+            }
+
+            [out appendString:@"\n--- GPSManager 全部实例方法 ---\n"];
+            unsigned int gn = 0;
+            Method *gl = class_copyMethodList(gps, &gn);
+            if (gl) {
+                for (unsigned int i = 0; i < gn; i++) {
+                    const char *e = method_getTypeEncoding(gl[i]);
+                    [out appendFormat:@"  %s\n      %s\n",
+                        sel_getName(method_getName(gl[i])), e ? e : "?"];
+                }
+                free(gl);
+            }
+        }
+    } @catch (NSException *e) {
+        [out appendFormat:@"GPSManager 查询异常: %@\n", e.reason];
     }
-    free(list);
+
+    // 3. CLSimulationManager
+    @try {
+        Class cls = NSClassFromString(@"CLSimulationManager");
+        [out appendFormat:@"\n\nCLSimulationManager: %@\n", cls ? @"找到" : @"没找到"];
+        if (cls) {
+            [out appendString:@"--- 实例方法 ---\n"];
+            unsigned int n = 0;
+            Method *list = class_copyMethodList(cls, &n);
+            if (list) {
+                for (unsigned int i = 0; i < n; i++) {
+                    const char *e = method_getTypeEncoding(list[i]);
+                    [out appendFormat:@"  %s\n      %s\n",
+                        sel_getName(method_getName(list[i])), e ? e : "?"];
+                }
+                free(list);
+            }
+        }
+    } @catch (NSException *e) {
+        [out appendFormat:@"CLSimulationManager 查询异常: %@\n", e.reason];
+    }
+
     return out;
 }
 

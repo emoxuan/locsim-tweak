@@ -85,9 +85,20 @@
 }
 
 - (void)showDiagnostics {
-    NSString *text = [[LSLocationDriver shared] diagnostics];
+    // 点诊断闪退，最可能是 diagnostics 里某一步抛异常。
+    // 这里再兜一层：即使 diagnostics 崩了，也不能把 App 带走。
+    NSString *text = nil;
+    @try {
+        text = [[LSLocationDriver shared] diagnostics];
+    } @catch (NSException *e) {
+        text = [NSString stringWithFormat:@"诊断生成失败：%@\n%@",
+                e.reason, e.callStackSymbols];
+    }
     if (text.length == 0) text = @"没有可用的诊断信息";
 
+    // 用 modal 呈现而不是 pushViewController：
+    // 这个列表页是包在 UINavigationController 里 modal 出来的，
+    // push 有时会因为层级问题出意外，modal 更稳。
     UIViewController *vc = [UIViewController new];
     vc.title = @"定位接口诊断";
     vc.view.backgroundColor = [UIColor systemBackgroundColor];
@@ -109,7 +120,19 @@
         [tv.bottomAnchor constraintEqualToAnchor:vc.view.bottomAnchor],
     ]];
 
-    [self.navigationController pushViewController:vc animated:YES];
+    UINavigationController *nav =
+        [[UINavigationController alloc] initWithRootViewController:vc];
+    vc.navigationItem.leftBarButtonItem =
+        [[UIBarButtonItem alloc] initWithTitle:@"关闭"
+                                         style:UIBarButtonItemStyleDone
+                                        target:self
+                                        action:@selector:dismissDiagnostics)];
+
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)dismissDiagnostics {
+    [self dismissViewControllerAnimated:YES completion:nil];
 }
 
 - (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s {
