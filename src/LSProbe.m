@@ -15,6 +15,60 @@
 
 static NSMutableString *gLog = nil;
 
+/// 把任意对象转成可读文本，控制长度
+static NSString *LSProbeDescribe(id v, int depth) {
+    if (!v || v == [NSNull null]) return @"(null)";
+
+    if ([v isKindOfClass:[NSString class]]) {
+        NSString *s = v;
+        if (s.length > 200) s = [[s substringToIndex:200] stringByAppendingString:@"…"];
+        return [NSString stringWithFormat:@"\"%@\"", s];
+    }
+    if ([v isKindOfClass:[NSNumber class]]) {
+        return [v stringValue];
+    }
+    if ([v isKindOfClass:[NSData class]]) {
+        NSData *d = v;
+        NSString *hex = [d subdataWithRange:NSMakeRange(0, MIN((NSUInteger)48, d.length))]
+            .description ?: @"";
+        // 尝试当 plist 解
+        id inner = [NSPropertyListSerialization propertyListWithData:d
+                                                            options:NSPropertyListImmutable
+                                                             format:NULL
+                                                              error:nil];
+        if (inner) {
+            return [NSString stringWithFormat:@"<NSData %lu B，可解为 plist> %@",
+                    (unsigned long)d.length, LSProbeDescribe(inner, depth + 1)];
+        }
+        return [NSString stringWithFormat:@"<NSData %lu B> %@", (unsigned long)d.length, hex];
+    }
+    if ([v isKindOfClass:[NSArray class]]) {
+        NSArray *a = v;
+        NSMutableString *m = [NSMutableString stringWithFormat:@"<NSArray %lu>", (unsigned long)a.count];
+        NSUInteger max = MIN(a.count, (NSUInteger)12);
+        for (NSUInteger i = 0; i < max; i++) {
+            [m appendFormat:@"\n        [%lu] %@", (unsigned long)i, LSProbeDescribe(a[i], depth + 1)];
+        }
+        if (a.count > max) [m appendFormat:@"\n        …还有 %lu 项", (unsigned long)(a.count - max)];
+        return m;
+    }
+    if ([v isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *d = v;
+        NSMutableString *m = [NSMutableString stringWithFormat:@"<NSDictionary %lu>", (unsigned long)d.count];
+        NSUInteger max = MIN(d.count, (NSUInteger)15);
+        NSUInteger i = 0;
+        for (id k in d) {
+            if (i++ >= max) break;
+            [m appendFormat:@"\n        %@ = %@", k, LSProbeDescribe(d[k], depth + 1)];
+        }
+        if (d.count > max) [m appendFormat:@"\n        …还有 %lu 项", (unsigned long)(d.count - max)];
+        return m;
+    }
+    NSString *s = [v description];
+    if (s.length > 200) s = [[s substringToIndex:200] stringByAppendingString:@"…"];
+    return s;
+}
+
 static void LSProbeAppend(NSString *fmt, ...) {
     if (!gLog) gLog = [NSMutableString string];
 
@@ -165,22 +219,67 @@ static void LSProbeInit(void) {
         }
     }
 
-    // 顺便看看原 App 自己的存储键，方便对齐
+    // 重点：找出原 App 把「位置列表」存在哪
+    //
+    // 从二进制里看到过这些名字：dataArray / totalDatas / daohangDatas
+    // / LSUserDefaultsManager / RemarkVC。
+    // 所以先扫 UserDefaults，再扫沙盒文件。
     LSProbeAppend(@"");
-    LSProbeAppend(@"--- 本 App UserDefaults 键（前 30 个）---");
+    LSProbeAppend(@"========== 位置数据探测 ==========");
+
     NSDictionary *ud = [[NSUserDefaults standardUserDefaults] dictionaryRepresentation];
     NSArray *keys = [[ud allKeys] sortedArrayUsingSelector:@selector(compare:)];
-    NSUInteger shown = MIN(keys.count, 30);
-    for (NSUInteger i = 0; i < shown; i++) {
-        NSString *k = keys[i];
+
+    LSProbeAppend(@"--- UserDefaults 全部键 (%lu) ---", (unsigned long)keys.count);
+    for (NSString *k in keys) {
         id v = ud[k];
-        NSString *vs = [v isKindOfClass:[NSData class]]
-            ? [NSString stringWithFormat:@"<NSData %lu B>", (unsigned long)[(NSData *)v length]]
-            : [NSString stringWithFormat:@"%@", v];
-        if (vs.length > 60) vs = [[vs substringToIndex:60] stringByAppendingString:@"…"];
-        LSProbeAppend(@"  %@ = %@", k, vs);
+        NSString *desc = LSProbeDescribe(v, 0);
+        LSProbeAppend(@"  [%@] %@", k, desc);
     }
-    LSProbeAppend(@"(共 %lu 个键)", (unsigned long)keys.count);
+
+    // 再扫沙盒里的 plist / json / sqlite
+    LSProbeAppend(@"");
+    LSProbeAppend(@"--- 沙盒文件 ---");
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString *docDir = dirs.firstObject;
+    NSString *container = [docDir stringByDeletingLastPathComponent];
+
+    for (NSString *sub in @[@"Documents", @"Library/Preferences", @"Library/Application Support", @"Library/Caches"]) {
+        NSString *p = [container stringByAppendingPathComponent:sub];
+        BOOL isDir = NO;
+        if (![fm fileExistsAtPath:p isDirectory:&isDir] || !isDir) continue;
+
+        NSArray *items = [fm contentsOfDirectoryAtPath:p error:nil];
+        if (items.count == 0) continue;
+
+        LSProbeAppend(@"%@/", sub);
+        for (NSString *name in items) {
+            NSString *full = [p stringByAppendingPathComponent:name];
+            BOOL d = NO;
+            [fm fileExistsAtPath:full isDirectory:&d];
+            if (d) continue;
+            unsigned long long sz = [[fm attributesOfItemAtPath:full error:nil] fileSize];
+            LSProbeAppend(@"   %@  (%llu B)", name, sz);
+
+            // .plist 直接读出来展示
+            if ([name hasSuffix:@".plist"] || [name hasSuffix:@".json"]) {
+                NSData *data = [NSData dataWithContentsOfFile:full];
+                if (data.length > 0 && data.length < 200000) {
+                    id obj = [NSPropertyListSerialization propertyListWithData:data
+                                                                      options:NSPropertyListImmutable
+                                                                       format:NULL
+                                                                        error:nil];
+                    if (!obj) {
+                        obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                    }
+                    if (obj) {
+                        LSProbeAppend(@"      -> %@", LSProbeDescribe(obj, 0));
+                    }
+                }
+            }
+        }
+    }
 
     LSProbeAppend(@"");
     LSProbeAppend(@"===== 探针结束，App 可正常使用 =====");
