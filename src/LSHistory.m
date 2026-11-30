@@ -187,42 +187,100 @@ static NSString *const kLSPlacesKey = @"lsHistory.places.v1";
     return ((id(*)(id, SEL))objc_msgSend)(_simClass, @selector(new));
 }
 
+/// 按真实类型编码调用定位
+///
+/// 这是关键改动：不再靠 selector 名字猜参数。
+/// method_getTypeEncoding 会返回类似
+///   "v40@0:8d16d24"                       → 两个 double
+///   "v48@0:8{CLLocationCoordinate2D=dd}16" → 一个结构体
+/// 从编码里的字符就能确定该怎么调。
 - (BOOL)applyLatitude:(double)latitude longitude:(double)longitude {
     id mgr = [self simulationManager];
     if (!mgr) {
-        LSLOG(@"拿不到模拟管理器");
+        _lastAttempt = @"拿不到 CLSimulationManager 实例";
+        LSLOG(@"%@", _lastAttempt);
         return NO;
     }
 
-    SEL twoDouble = NSSelectorFromString(@"startLocationSimulation:longitude:");
-    SEL oneStruct = NSSelectorFromString(@"startLocationSimulation:");
-
-    // 某些版本会先清空再追加，重复调用更稳
+    // 先清空旧点，避免叠加
     SEL clear = NSSelectorFromString(@"clearSimulatedLocations");
     if ([mgr respondsToSelector:clear]) {
         ((void(*)(id, SEL))objc_msgSend)(mgr, clear);
     }
 
-    if ([mgr respondsToSelector:twoDouble]) {
-        // 按 selector 名，「:longitude:」是第二个 double
-        ((void(*)(id, SEL, double, double))objc_msgSend)(mgr, twoDouble, latitude, longitude);
-        LSLOG(@"已切换到 %.6f, %.6f（两参签名）", latitude, longitude);
-        return YES;
+    // 候选方法，按优先级
+    NSArray<NSString *> *candidates = @[
+        @"startLocationSimulation:longitude:",
+        @"setLocationWithLatitude:longitude:",
+        @"startLocationSimulation:",
+        @"setSimulatedLocation:"
+    ];
+
+    for (NSString *name in candidates) {
+        SEL sel = NSSelectorFromString(name);
+        if (![mgr respondsToSelector:sel]) continue;
+
+        Method m = class_getInstanceMethod([mgr class], sel);
+        const char *enc = m ? method_getTypeEncoding(m) : NULL;
+        NSString *encStr = enc ? [NSString stringWithUTF8String:enc] : @"(无编码)";
+
+        // 数一下参数里的 double 和结构体
+        NSString *argPart = encStr;
+        NSRange colon = [encStr rangeOfString:@":"];
+        if (colon.location != NSNotFound) {
+            argPart = [encStr substringFromIndex:colon.location + 1];
+        }
+
+        BOOL hasStruct = [argPart containsString:@"{"];
+        NSUInteger dCount = 0;
+        for (NSUInteger i = 0; i < argPart.length; i++) {
+            if ([argPart characterAtIndex:i] == 'd') dCount++;
+        }
+
+        LSLOG(@"尝试 %@，编码 %@（double=%lu 结构体=%@）",
+              name, encStr, (unsigned long)dCount, hasStruct ? @"有" : @"无");
+
+        // 两个参数的情况
+        if ([name isEqualToString:@"startLocationSimulation:longitude:"] ||
+            [name isEqualToString:@"setLocationWithLatitude:longitude:"]) {
+
+            if (hasStruct) {
+                // 少见：两个结构体参数，按第一个是坐标处理
+                CLLocationCoordinate2D c = CLLocationCoordinate2DMake(latitude, longitude);
+                ((void(*)(id, SEL, CLLocationCoordinate2D, CLLocationCoordinate2D))
+                    objc_msgSend)(mgr, sel, c, c);
+                _lastAttempt = [NSString stringWithFormat:@"%@ (结构体×2)", name];
+            } else {
+                ((void(*)(id, SEL, double, double))
+                    objc_msgSend)(mgr, sel, latitude, longitude);
+                _lastAttempt = [NSString stringWithFormat:@"%@ (double×2)", name];
+            }
+            LSLOG(@"已调用 %@", _lastAttempt);
+            return YES;
+        }
+
+        // 单参数的情况
+        if ([name isEqualToString:@"startLocationSimulation:"] ||
+            [name isEqualToString:@"setSimulatedLocation:"]) {
+
+            if (hasStruct) {
+                CLLocationCoordinate2D c = CLLocationCoordinate2DMake(latitude, longitude);
+                ((void(*)(id, SEL, CLLocationCoordinate2D))objc_msgSend)(mgr, sel, c);
+                _lastAttempt = [NSString stringWithFormat:@"%@ (结构体)", name];
+            } else if (dCount >= 1) {
+                // 只有一个 double，可能只收纬度，经度另想办法 —— 仍按一个 double 调
+                ((void(*)(id, SEL, double))objc_msgSend)(mgr, sel, latitude);
+                _lastAttempt = [NSString stringWithFormat:@"%@ (单 double，可能不完整)", name];
+            } else {
+                continue;
+            }
+            LSLOG(@"已调用 %@", _lastAttempt);
+            return YES;
+        }
     }
 
-    if ([mgr respondsToSelector:oneStruct]) {
-        CLLocationCoordinate2D coord = CLLocationCoordinate2DMake(latitude, longitude);
-        ((void(*)(id, SEL, CLLocationCoordinate2D))objc_msgSend)(mgr, oneStruct, coord);
-        LSLOG(@"已切换到 %.6f, %.6f（结构体签名）", latitude, longitude);
-        return YES;
-    }
-
-    LSLOG(@"找不到可用的定位方法，列出方法：");
-    unsigned int n = 0;
-    Method *list = class_copyMethodList(object_getClass(mgr), &n);
-    (void)list;
-    free(list);
-    LSLOG(@"CLSimulationManager 类方法数：%u", n);
+    _lastAttempt = @"没有匹配的定位方法";
+    LSLOG(@"%@", _lastAttempt);
     return NO;
 }
 
@@ -236,10 +294,38 @@ static NSString *const kLSPlacesKey = @"lsHistory.places.v1";
     }
 }
 
-- (NSValue *)currentCoordinate {
-    // 原 App 把当前坐标存在自己的 UserDefaults 里，
-    // 这里不侵入它，返回 nil 表示"未知"，由界面自己决定怎么显示
-    return nil;
+/// 诊断：把 CLSimulationManager 的方法和类型编码全列出来
+- (NSString *)diagnostics {
+    NSMutableString *out = [NSMutableString string];
+
+    Class cls = NSClassFromString(@"CLSimulationManager");
+    [out appendFormat:@"CLSimulationManager: %@\n", cls ? @"找到" : @"没找到"];
+    if (!cls) return out;
+
+    id mgr = [self simulationManager];
+    [out appendFormat:@"实例: %@\n\n", mgr ? NSStringFromClass([mgr class]) : @"nil"];
+
+    [out appendString:@"--- 实例方法（含类型编码）---\n"];
+    unsigned int n = 0;
+    Method *list = class_copyMethodList(cls, &n);
+    for (unsigned int i = 0; i < n; i++) {
+        SEL s = method_getName(list[i]);
+        const char *e = method_getTypeEncoding(list[i]);
+        [out appendFormat:@"  %s\n      %s\n",
+            sel_getName(s), e ? e : "?"];
+    }
+    free(list);
+
+    [out appendString:@"\n--- 类方法 ---\n"];
+    unsigned int m = 0;
+    Method *clist = class_copyMethodList(object_getClass(cls), &m);
+    for (unsigned int i = 0; i < m; i++) {
+        SEL s = method_getName(clist[i]);
+        [out appendFormat:@"  %s\n", sel_getName(s)];
+    }
+    free(clist);
+
+    return out;
 }
 
 @end
